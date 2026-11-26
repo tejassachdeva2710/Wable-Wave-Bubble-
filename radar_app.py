@@ -1,9 +1,11 @@
 from __future__ import annotations
 import asyncio
 import calendar
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from ctypes import wintypes
 from datetime import datetime
+import gc
 import io
 import json
 import math
@@ -11,9 +13,10 @@ import queue
 import sys
 import threading
 import time
+import traceback
 import webbrowser
 from collections import deque
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse
 
 try:
@@ -289,6 +292,8 @@ class DynamicIslandHUD:
         self.action_color = '#0a84ff'
         self._last_media_key = ('', '')
         self._last_render_key = None
+        self._plate_cache: tuple | None = None
+        self._last_err_print = 0.0
         self._font = None
         self._font_title = None
         self._font_sub = None
@@ -399,6 +404,30 @@ class DynamicIslandHUD:
 
             U.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
             U.DefWindowProcW.restype = ctypes.c_longlong
+            U.GetDC.argtypes = [wintypes.HWND]
+            U.GetDC.restype = wintypes.HDC
+            U.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+            U.ReleaseDC.restype = ctypes.c_int
+            U.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+            U.GetCursorPos.restype = wintypes.BOOL
+            U.UpdateLayeredWindow.argtypes = [
+                wintypes.HWND, wintypes.HDC, ctypes.POINTER(POINT), ctypes.POINTER(SIZE),
+                wintypes.HDC, ctypes.POINTER(POINT), wintypes.COLORREF, ctypes.POINTER(BLENDFUNCTION), wintypes.DWORD
+            ]
+            U.UpdateLayeredWindow.restype = wintypes.BOOL
+            G.CreateCompatibleDC.argtypes = [wintypes.HDC]
+            G.CreateCompatibleDC.restype = wintypes.HDC
+            G.DeleteDC.argtypes = [wintypes.HDC]
+            G.DeleteDC.restype = wintypes.BOOL
+            G.CreateDIBSection.argtypes = [
+                wintypes.HDC, ctypes.POINTER(BITMAPINFOHEADER), wintypes.UINT,
+                ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD
+            ]
+            G.CreateDIBSection.restype = wintypes.HBITMAP
+            G.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+            G.SelectObject.restype = wintypes.HGDIOBJ
+            G.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+            G.DeleteObject.restype = wintypes.BOOL
 
             def wnd_proc(h, m, w, l):
                 if m == 0x0021:  # WM_MOUSEACTIVATE -> MA_NOACTIVATE (never steal focus!)
@@ -452,29 +481,38 @@ class DynamicIslandHUD:
                     U.ShowWindow(self.hwnd, 8 if self.visible else 0)
 
                 if self.visible:
-                    # Smooth hover tracking against active pill bounds
-                    now_loop = time.monotonic()
-                    if U.GetCursorPos(ctypes.byref(cur_pt)):
-                        x1, y1, x2, y2 = self._pill_bounds
-                        inside = (x1 - 8 <= cur_pt.x <= x2 + 8) and (y1 - 6 <= cur_pt.y <= y2 + 12)
-                        if inside:
-                            self.hovered = True
-                            self._hover_exit_time = 0.0
-                        elif self.hovered:
-                            if self._hover_exit_time == 0.0:
-                                self._hover_exit_time = now_loop
-                            elif (now_loop - self._hover_exit_time) > 0.36:
-                                self.hovered = False
-                                self.pinned_expand = False
+                    try:
+                        # Smooth hover tracking against active pill bounds
+                        now_loop = time.monotonic()
+                        if U.GetCursorPos(ctypes.byref(cur_pt)):
+                            x1, y1, x2, y2 = self._pill_bounds
+                            inside = (x1 - 8 <= cur_pt.x <= x2 + 8) and (y1 - 6 <= cur_pt.y <= y2 + 12)
+                            if inside:
+                                self.hovered = True
                                 self._hover_exit_time = 0.0
-                    self._render_frame(U, G, POINT, SIZE, BLENDFUNCTION, BITMAPINFOHEADER)
+                            elif self.hovered:
+                                if self._hover_exit_time == 0.0:
+                                    self._hover_exit_time = now_loop
+                                elif (now_loop - self._hover_exit_time) > 0.36:
+                                    self.hovered = False
+                                    self.pinned_expand = False
+                                    self._hover_exit_time = 0.0
+                        self._render_frame(U, G, POINT, SIZE, BLENDFUNCTION, BITMAPINFOHEADER)
+                    except MemoryError:
+                        self._plate_cache = None
+                        gc.collect()
+                    except Exception:
+                        t_now = time.monotonic()
+                        if (t_now - self._last_err_print) > 5.0:
+                            self._last_err_print = t_now
+                            traceback.print_exc()
 
-                time.sleep(0.020)
+                time.sleep(0.025)
 
             if self.hwnd:
                 U.DestroyWindow(self.hwnd)
-        except Exception as e:
-            print(f'DynamicIslandHUD error: {e}')
+        except Exception:
+            traceback.print_exc()
 
     def _fmt_mmss(self, sec: float, negative: bool = False) -> str:
         s_int = max(0, int(round(sec)))
@@ -624,9 +662,6 @@ class DynamicIslandHUD:
         y_pos = max(0, self.y - pad + 4)
         self._pill_bounds = (x_pos + pad, y_pos + pad - 4, x_pos + pad + pw, y_pos + pad - 4 + ph)
 
-        canvas_img = Image.new('RGBA', (win_w * s, win_h * s), (0, 0, 0, 0))
-        shadow_img = Image.new('RGBA', (win_w * s, win_h * s), (0, 0, 0, 0))
-        sdraw = ImageDraw.Draw(shadow_img)
         px1, py1 = pad * s, (pad - 4) * s
         px2, py2 = px1 + pw * s, py1 + ph * s
 
@@ -637,24 +672,36 @@ class DynamicIslandHUD:
             frac = min(1.0, max(0.0, (ph - 40.0) / 110.0))
             rad = int(round(((ph * s) * 0.5) * (1.0 - frac) + (30 * s) * frac))
 
-        sdraw.rounded_rectangle([px1, py1 + 8, px2, py2 + 16], radius=rad, fill=(0, 0, 0, 145))
-        shadow_img = shadow_img.filter(ImageFilter.GaussianBlur(radius=9))
-        canvas_img = Image.alpha_composite(canvas_img, shadow_img)
+        use_glow = (ph >= 145 and pw >= 320 and self.active_page == 0) or (mode_state == 'toast')
+        glow_col_plate = (accent if has_media else ((48, 209, 88) if locked else (10, 132, 255))) if (ph >= 145 and self.active_page == 0) else accent
+        plate_key = (pw, ph, rad, glow_col_plate if use_glow else None)
+        if self._plate_cache is not None and self._plate_cache[0] == plate_key:
+            canvas_img = self._plate_cache[1].copy()
+        else:
+            canvas_img = Image.new('RGBA', (win_w * s, win_h * s), (0, 0, 0, 0))
+            shadow_img = Image.new('RGBA', (win_w * s, win_h * s), (0, 0, 0, 0))
+            sdraw = ImageDraw.Draw(shadow_img)
+            sdraw.rounded_rectangle([px1, py1 + 8, px2, py2 + 16], radius=rad, fill=(0, 0, 0, 145))
+            shadow_img = shadow_img.filter(ImageFilter.GaussianBlur(radius=9))
+            canvas_img = Image.alpha_composite(canvas_img, shadow_img)
+
+            pdraw = ImageDraw.Draw(canvas_img)
+            pdraw.rounded_rectangle([px1, py1, px2, py2], radius=rad, fill=(10, 10, 13, 248), outline=(255, 255, 255, 32), width=2)
+            if use_glow:
+                strength = 72 if ph >= 145 else 70
+                canvas_img = self._draw_ambient_glow(canvas_img, px1, py1, px2, py2, rad, glow_col_plate, strength=strength)
+                pdraw = ImageDraw.Draw(canvas_img)
+                pdraw.rounded_rectangle([px1, py1, px2, py2], radius=rad, outline=(255, 255, 255, 34), width=2)
+            self._plate_cache = (plate_key, canvas_img)
+            canvas_img = canvas_img.copy()
 
         draw = ImageDraw.Draw(canvas_img)
-        # Deep obsidian dark glass shell (Screenshots 1, 2, 3)
-        draw.rounded_rectangle([px1, py1, px2, py2], radius=rad, fill=(10, 10, 13, 248), outline=(255, 255, 255, 32), width=2)
-
         new_btns: dict[str, tuple[int, int, int, int]] = {}
 
         if ph >= 145 and pw >= 320:
             # ══ FULL INTERACTIVE EXPANDED WIDGET (388x182) ══
             if self.active_page == 0:
                 glow_col = accent if has_media else ((48, 209, 88) if locked else (10, 132, 255))
-                canvas_img = self._draw_ambient_glow(canvas_img, px1, py1, px2, py2, rad, glow_col, strength=85)
-                draw = ImageDraw.Draw(canvas_img)
-                # Subtle inner top glass hairline
-                draw.rounded_rectangle([px1, py1, px2, py2], radius=rad, outline=(255, 255, 255, 34), width=2)
 
                 # Top-left 58x58 rounded album art + tiny bottom-right source badge
                 ax, ay, asz = px1 + 22 * s, py1 + 20 * s, 56 * s
@@ -851,9 +898,6 @@ class DynamicIslandHUD:
 
         elif mode_state == 'toast':
             # ══ COMPACT NOTIFICATION / ACTION MORPH CARD ══
-            canvas_img = self._draw_ambient_glow(canvas_img, px1, py1, px2, py2, rad, accent, strength=70)
-            draw = ImageDraw.Draw(canvas_img)
-            draw.rounded_rectangle([px1, py1, px2, py2], radius=rad, outline=(255, 255, 255, 34), width=2)
             cy = (py1 + py2) // 2
             art = media.get('art') if has_media else None
             if art is not None and (cur_text == media.get('title') or 'Play' in cur_text or 'Track' in cur_text):
@@ -924,29 +968,41 @@ class DynamicIslandHUD:
         raw = bgra.tobytes()
 
         hdc_screen = U.GetDC(None)
-        hdc_mem = G.CreateCompatibleDC(hdc_screen)
-        bmi = BITMAPINFOHEADER()
-        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.biWidth = win_w
-        bmi.biHeight = -win_h
-        bmi.biPlanes = 1
-        bmi.biBitCount = 32
-        bmi.biCompression = 0
+        if not hdc_screen:
+            return
+        hdc_mem = 0
+        hbmp = 0
+        try:
+            hdc_mem = G.CreateCompatibleDC(hdc_screen)
+            if not hdc_mem:
+                return
+            bmi = BITMAPINFOHEADER()
+            bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.biWidth = win_w
+            bmi.biHeight = -win_h
+            bmi.biPlanes = 1
+            bmi.biBitCount = 32
+            bmi.biCompression = 0
 
-        ppv = ctypes.c_void_p()
-        hbmp = G.CreateDIBSection(hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(ppv), None, 0)
-        if hbmp and ppv.value:
-            ctypes.memmove(ppv.value, raw, len(raw))
-            old_bmp = G.SelectObject(hdc_mem, hbmp)
-            pt_dst = POINT(x_pos, y_pos)
-            sz = SIZE(win_w, win_h)
-            pt_src = POINT(0, 0)
-            blend = BLENDFUNCTION(0, 0, 255, 1)
-            U.UpdateLayeredWindow(self.hwnd, hdc_screen, ctypes.byref(pt_dst), ctypes.byref(sz), hdc_mem, ctypes.byref(pt_src), 0, ctypes.byref(blend), 2)
-            G.SelectObject(hdc_mem, old_bmp)
-            G.DeleteObject(hbmp)
-        G.DeleteDC(hdc_mem)
-        U.ReleaseDC(None, hdc_screen)
+            ppv = ctypes.c_void_p()
+            hbmp = G.CreateDIBSection(hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(ppv), None, 0)
+            if hbmp and ppv.value:
+                ctypes.memmove(ppv.value, raw, len(raw))
+                old_bmp = G.SelectObject(hdc_mem, hbmp)
+                try:
+                    pt_dst = POINT(x_pos, y_pos)
+                    sz = SIZE(win_w, win_h)
+                    pt_src = POINT(0, 0)
+                    blend = BLENDFUNCTION(0, 0, 255, 1)
+                    U.UpdateLayeredWindow(self.hwnd, hdc_screen, ctypes.byref(pt_dst), ctypes.byref(sz), hdc_mem, ctypes.byref(pt_src), 0, ctypes.byref(blend), 2)
+                finally:
+                    G.SelectObject(hdc_mem, old_bmp)
+        finally:
+            if hbmp:
+                G.DeleteObject(hbmp)
+            if hdc_mem:
+                G.DeleteDC(hdc_mem)
+            U.ReleaseDC(None, hdc_screen)
 
 
 class RadarEngine:
@@ -2673,19 +2729,44 @@ async function pollState() {
   renderSpectrum();
 }
 
-setInterval(pollState, 75);
+setInterval(pollState, 120);
 pollState();
 </script>
 </body>
 </html>
 '''
 
+
+class PooledHTTPServer(HTTPServer):
+    """Fixed thread-pool HTTP server preventing OS thread exhaustion during rapid UI polling."""
+    allow_reuse_address = True
+
+    def __init__(self, server_address, RequestHandlerClass):
+        self._pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix='RadarHTTP')
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address):
+        self._pool.submit(self.process_request_thread, request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+
+    def server_close(self):
+        super().server_close()
+        self._pool.shutdown(wait=False)
+
+
 def main():
     engine = RadarEngine()
     Handler.engine = engine
 
     # Standby by default — never auto-starts or does actions unprompted!
-    server = ThreadingHTTPServer(('127.0.0.1', 8421), Handler)
+    server = PooledHTTPServer(('127.0.0.1', 8421), Handler)
     url = f'http://127.0.0.1:{server.server_address[1]}/'
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"Acoustic Doppler Radar Dashboard ready at {url} (Standby mode)")
