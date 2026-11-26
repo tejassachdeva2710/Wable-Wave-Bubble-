@@ -27,7 +27,7 @@ No camera, no external sensors, and no cloud connectivity are used. All processi
    ```bash
    pip install -r requirements.txt
    ```
-2. Double-click `launch.bat` or run:
+2. Double-click `Acoustic Radar.bat` or run:
    ```bash
    python radar_app.py
    ```
