@@ -9,6 +9,7 @@ import gc
 import io
 import json
 import math
+import os
 import queue
 import sys
 import threading
@@ -45,6 +46,7 @@ except Exception:
 RATE = 48000
 BLOCK = 1024
 DEFAULT_CARRIER = 19500.0
+SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'radar_settings.json')
 MODES = ['Auto (Context-Aware)', 'Browser tabs', 'Windows Apps (Alt+Tab)', 'Spotify', 'Page scroll', 'Presentation', 'Air Theremin']
 
 # Cosmic C-Minor Pentatonic scale for contactless Air Theremin mode
@@ -310,9 +312,9 @@ class DynamicIslandHUD:
         self.sw = 1920
         self.pad = 22  # shadow/overshoot halo margin
 
-        # Interactive hover / pin / page state (0=Media, 1=Hardware Monitor, 2=Calendar, 3=3D Hand & Gestures)
+        # Interactive hover / pin / page state (0=Media, 1=Hardware, 2=Calendar, 3=3D Hand & Gestures, 4=Range & Room)
         self.active_page = 0
-        self.num_pages = 4
+        self.num_pages = 5
         self.hovered = False
         self.pinned_expand = False
         self._hover_exit_time = 0.0
@@ -384,15 +386,26 @@ class DynamicIslandHUD:
         else:
             self.engine.start()
 
-    def _update_sens_from_x(self, lx: int):
-        rect = self._btn_rects.get('sens_slider')
+    def _update_slider_from_x(self, key: str, lx: int):
+        rect = self._btn_rects.get(key)
         if not rect:
             return
         x1, _, x2, _ = rect
         if x2 <= x1:
             return
         frac = max(0.0, min(1.0, (lx - x1) / float(x2 - x1)))
-        self.engine.sensitivity = int(round(20 + frac * 80))
+        if key == 'sens_slider':
+            self.engine.sensitivity = int(round(20 + frac * 80))
+        elif key == 'range_slider':
+            self.engine.range_pct = int(round(15 + frac * 85))
+        elif key == 'rebound_slider':
+            self.engine.rebound_cooldown = round(0.5 + frac * 1.7, 2)
+        elif key == 'speed_slider':
+            new_spd = int(round(22 + frac * 38))
+            if new_spd != self.engine.min_speed_hz:
+                self.engine.min_speed_hz = new_spd
+                with self.engine._lock:
+                    self.engine._update_bins()
 
     def _handle_click(self, lx: int, ly: int):
         # 1. Check interactive widget buttons & drag regions
@@ -419,23 +432,33 @@ class DynamicIslandHUD:
                     self._drag_last = (lx, ly)
                     self.pinned_expand = True
                     return
-                elif name == 'sens_slider':
-                    self._drag_mode = 'sens'
-                    self._update_sens_from_x(lx)
+                elif name in ('sens_slider', 'range_slider', 'rebound_slider', 'speed_slider'):
+                    self._drag_mode = name
+                    self._update_slider_from_x(name, lx)
+                    return
+                elif name == 'calibrate_room':
+                    self.engine.start_calibration(1.5)
+                    return
+                elif name.startswith('preset_'):
+                    self.engine.apply_preset(name.split('_')[1])
+                    self.engine.save_settings()
                     return
                 elif name == 'mode_prev':
                     idx = MODES.index(self.engine.mode) if self.engine.mode in MODES else 0
                     self.engine.mode = MODES[(idx - 1) % len(MODES)]
                     self.engine._latest['mode'] = self.engine.mode
+                    self.engine.save_settings()
                     return
                 elif name == 'mode_next':
                     idx = MODES.index(self.engine.mode) if self.engine.mode in MODES else 0
                     self.engine.mode = MODES[(idx + 1) % len(MODES)]
                     self.engine._latest['mode'] = self.engine.mode
+                    self.engine.save_settings()
                     return
                 elif name.startswith('freq_'):
                     f = float(name.split('_')[1])
                     self.engine.set_carrier(f)
+                    self.engine.save_settings()
                     return
                 elif name.startswith('dot_'):
                     idx = int(name.split('_')[1])
@@ -453,8 +476,8 @@ class DynamicIslandHUD:
             self._drag_last = (lx, ly)
             self.hand_yaw += dx * 0.035
             self.hand_pitch = max(-1.1, min(1.1, self.hand_pitch + dy * 0.030))
-        elif self._drag_mode == 'sens':
-            self._update_sens_from_x(lx)
+        elif self._drag_mode in ('sens_slider', 'range_slider', 'rebound_slider', 'speed_slider'):
+            self._update_slider_from_x(self._drag_mode, lx)
 
     def _run(self):
         if sys.platform != 'win32':
@@ -541,6 +564,8 @@ class DynamicIslandHUD:
                     self._handle_mouse_move(lx, ly)
                     return 0
                 if m == 0x0202:  # WM_LBUTTONUP
+                    if self._drag_mode in ('sens_slider', 'range_slider', 'rebound_slider', 'speed_slider'):
+                        self.engine.save_settings()
                     self._drag_mode = ''
                     return 0
                 if m == 0x0204:  # WM_RBUTTONDOWN -> collapse/unpin cleanly
@@ -773,7 +798,10 @@ class DynamicIslandHUD:
             pw, ph, mode_state, self.active_page, has_media, is_playing,
             media.get('title', ''), pos_sec_int, dur_sec_int, time_str,
             self.engine.enabled, locked, self.engine.mode, self.engine.snap_count,
-            self.engine.sensitivity, int(self.engine.carrier_freq),
+            self.engine.sensitivity, self.engine.range_pct, self.engine.rebound_cooldown,
+            self.engine.min_speed_hz, int(self.engine.carrier_freq),
+            round(max(self.engine._latest.get('pos_energy', 0.0), self.engine._latest.get('neg_energy', 0.0)), 4) if self.active_page == 4 else 0,
+            int((self.engine.calibrating_until - now) * 4) if self.engine.calibrating_until > now else 0,
             round(self.hand_yaw, 2) if self.active_page == 3 else 0,
             round(self.hand_pitch, 2) if self.active_page == 3 else 0,
             round(float(hw.get('cpu_pct', 0.0)), 0), round(float(hw.get('ram_used_gb', 0.0)), 1),
@@ -802,11 +830,11 @@ class DynamicIslandHUD:
             frac = min(1.0, max(0.0, (ph - 40.0) / 110.0))
             rad = int(round(((ph * s) * 0.5) * (1.0 - frac) + (30 * s) * frac))
 
-        use_glow = (ph >= 145 and pw >= 320 and self.active_page in (0, 3)) or (mode_state == 'toast')
+        use_glow = (ph >= 145 and pw >= 320 and self.active_page in (0, 3, 4)) or (mode_state == 'toast')
         glow_col_plate = (
             (accent if has_media else ((48, 209, 88) if locked else (10, 132, 255)))
             if (ph >= 145 and self.active_page == 0)
-            else ((56, 189, 248) if (ph >= 145 and self.active_page == 3) else accent)
+            else ((56, 189, 248) if (ph >= 145 and self.active_page in (3, 4)) else accent)
         )
         plate_key = (pw, ph, rad, glow_col_plate if use_glow else None, is_animating)
         if self._plate_cache is not None and self._plate_cache[0] == plate_key:
@@ -1034,7 +1062,7 @@ class DynamicIslandHUD:
                             fg = (120, 120, 128, 255) if is_past else (240, 240, 244, 255)
                             draw.text((dx, ry), str(day_num), fill=fg, font=self._font_small, anchor='mm')
 
-            else:
+            elif self.active_page == 3:
                 # ══ PAGE 3: INTERACTIVE 3D HAND SCAN & GESTURE CONTROL STUDIO ══
                 vx1, vy1, vx2, vy2 = px1 + 18 * s, py1 + 18 * s, px1 + 162 * s, py2 - 18 * s
                 draw.rounded_rectangle([vx1, vy1, vx2, vy2], radius=16 * s, fill=(17, 19, 26, 255), outline=(56, 189, 248, 45), width=2)
@@ -1133,7 +1161,80 @@ class DynamicIslandHUD:
                     draw.text(((fx1 + fx2) // 2, (fy1 + fy2) // 2), f_lbl, fill=(245, 248, 252, 255) if is_f else (150, 154, 165, 255), font=self._font_small, anchor='mm')
                     new_btns[f'freq_{int(f_val)}'] = (fx1 // s, fy1 // s, fx2 // s, fy2 // s)
 
-            # Far-right 5 vertical page dots (dots 0..3 jump directly to Pages 0..3)
+            else:
+                # ══ PAGE 4: ACOUSTIC RANGE, RETURN LOCK & ROOM CALIBRATION ══
+                vx1, vy1, vx2, vy2 = px1 + 18 * s, py1 + 18 * s, px1 + 162 * s, py2 - 18 * s
+                draw.rounded_rectangle([vx1, vy1, vx2, vy2], radius=16 * s, fill=(17, 19, 26, 255), outline=(56, 189, 248, 45), width=2)
+
+                # Live Ultrasonic Reach Scope (shows active zone radius vs live room/chair echo ping)
+                sc_cx = (vx1 + vx2) // 2
+                sc_cy = vy1 + 65 * s
+                max_r = 40 * s
+                r_frac = max(0.0, min(1.0, (self.engine.range_pct - 15.0) / 85.0))
+                reach_r = int(14 * s + r_frac * (max_r - 14 * s))
+                # Outer room zone (ignored faint rings)
+                for rr in (max_r, int(max_r * 0.66), int(max_r * 0.33)):
+                    draw.ellipse([sc_cx - rr, sc_cy - rr, sc_cx + rr, sc_cy + rr], outline=(100, 110, 128, 48), width=1)
+                # Active detection bubble matching Reach slider
+                draw.ellipse([sc_cx - reach_r, sc_cy - reach_r, sc_cx + reach_r, sc_cy + reach_r], fill=(56, 189, 248, 36), outline=(56, 189, 248, 200), width=2)
+
+                # Live room/hand echo ring mapped onto scope (0..0.055)
+                live_e = max(float(self.engine._latest.get('pos_energy', 0.0)), float(self.engine._latest.get('neg_energy', 0.0)))
+                e_gate = max(self.engine._calibrated_floor, 0.045 - r_frac * 0.037)
+                # Echo pulse: close strong wave maps near center (inside active bubble), weak chair move maps far out
+                ping_r = int(max(6 * s, min(max_r, max_r - min(1.0, live_e / 0.055) * (max_r - 8 * s))))
+                hits_zone = (live_e >= e_gate) and self.engine.enabled
+                ping_col = (48, 209, 88) if hits_zone else (255, 159, 10)
+                if self.engine.enabled:
+                    draw.ellipse([sc_cx - ping_r, sc_cy - ping_r, sc_cx + ping_r, sc_cy + ping_r], outline=(*ping_col, 220), width=2)
+                draw.ellipse([sc_cx - 4 * s, sc_cy - 4 * s, sc_cx + 4 * s, sc_cy + 4 * s], fill=(240, 248, 255, 255))
+
+                is_cal = (self.engine.calibrating_until > now)
+                status_txt = f"Zone: ~{int(15 + r_frac * 55)} cm" if not is_cal else f"Listening {max(0.0, self.engine.calibrating_until - now):.1f}s"
+                draw.text((sc_cx, vy1 + 11 * s), status_txt, fill=(56, 189, 248, 255) if is_cal else (142, 148, 162, 255), font=self._font_small, anchor='mm')
+
+                # Bottom of left bay: 1-Tap Calibrate Room button
+                cb1, cb2, cby1, cby2 = vx1 + 10 * s, vx2 - 10 * s, vy2 - 30 * s, vy2 - 8 * s
+                c_bg = (56, 189, 248, 65) if is_cal else (28, 32, 42, 255)
+                c_ol = (56, 189, 248, 230) if is_cal else (255, 255, 255, 34)
+                draw.rounded_rectangle([cb1, cby1, cb2, cby2], radius=9 * s, fill=c_bg, outline=c_ol, width=1)
+                c_lbl = 'Calibrating...' if is_cal else 'Calibrate Room'
+                draw.text(((cb1 + cb2) // 2, (cby1 + cby2) // 2), c_lbl, fill=(245, 248, 252, 255), font=self._font_small, anchor='mm')
+                new_btns['calibrate_room'] = (cb1 // s, cby1 // s, cb2 // s, cby2 // s)
+
+                # ── Right Panel: Environment Presets + 3 Precision Sliders ──
+                rx1, rx2 = vx2 + 12 * s, px2 - 22 * s
+                # 1. Environment Presets (Close | Normal | Room)
+                py1_p, py2_p = py1 + 18 * s, py1 + 42 * s
+                pw_p = (rx2 - rx1 - 8 * s) // 3
+                presets = (('close', 'Close', 45), ('normal', 'Normal', 85), ('room', 'Room', 98))
+                for pi, (p_key, p_lbl, p_target_r) in enumerate(presets):
+                    px_a = rx1 + pi * (pw_p + 4 * s)
+                    px_b = px_a + pw_p
+                    is_p = (abs(self.engine.range_pct - p_target_r) <= 4)
+                    draw.rounded_rectangle([px_a, py1_p, px_b, py2_p], radius=8 * s, fill=(56, 189, 248, 52) if is_p else (24, 25, 32, 255), outline=(56, 189, 248, 220) if is_p else (255, 255, 255, 24), width=1)
+                    draw.text(((px_a + px_b) // 2, (py1_p + py2_p) // 2), p_lbl, fill=(245, 248, 252, 255) if is_p else (155, 160, 170, 255), font=self._font_small, anchor='mm')
+                    new_btns[f'preset_{p_key}'] = (px_a // s, py1_p // s, px_b // s, py2_p // s)
+
+                # 2. Three Precision Sliders: REACH, RETURN LOCK, MIN SPEED
+                sliders = [
+                    ('range_slider', 'REACH (DISTANCE)', f"{self.engine.range_pct}%", r_frac, (48, 209, 88)),
+                    ('rebound_slider', 'RETURN LOCK', f"{self.engine.rebound_cooldown:.2f}s", max(0.0, min(1.0, (self.engine.rebound_cooldown - 0.5) / 1.7)), (255, 159, 10)),
+                    ('speed_slider', 'MIN SPEED', f"{self.engine.min_speed_hz} Hz", max(0.0, min(1.0, (self.engine.min_speed_hz - 22.0) / 38.0)), (191, 90, 242)),
+                ]
+                for si, (s_key, s_lbl, s_val, s_fr, s_col) in enumerate(sliders):
+                    sy_a = py1 + (50 + si * 38) * s
+                    sy_b = sy_a + 32 * s
+                    draw.text((rx1 + 2 * s, sy_a + 7 * s), s_lbl, fill=(142, 145, 155, 255), font=self._font_small, anchor='lm')
+                    draw.text((rx2 - 2 * s, sy_a + 7 * s), s_val, fill=(*s_col, 255), font=self._font_small, anchor='rm')
+                    ty_s = sy_a + 22 * s
+                    draw.rounded_rectangle([rx1 + 2 * s, ty_s - 2 * s, rx2 - 2 * s, ty_s + 2 * s], radius=2 * s, fill=(255, 255, 255, 34))
+                    sf_x = int(rx1 + 2 * s + ((rx2 - rx1 - 4 * s) * s_fr))
+                    draw.rounded_rectangle([rx1 + 2 * s, ty_s - 2 * s, max(rx1 + 6 * s, sf_x), ty_s + 2 * s], radius=2 * s, fill=(*s_col, 255))
+                    draw.ellipse([sf_x - 5 * s, ty_s - 5 * s, sf_x + 5 * s, ty_s + 5 * s], fill=(248, 250, 255, 255), outline=(*s_col, 255), width=2)
+                    new_btns[s_key] = (rx1 // s, sy_a // s, rx2 // s, sy_b // s)
+
+            # Far-right 5 vertical page dots (dots 0..4 jump directly to Pages 0..4)
             dot_rx = px2 - 14 * s
             dot_cy = (py1 + py2) // 2
             for di in range(5):
@@ -1259,7 +1360,12 @@ class RadarEngine:
     def __init__(self):
         self.input_device = None
         self.output_device = None
-        self.sensitivity = 70  # Balanced sweet spot (2.11x SNR, 1.85x CFAR, 0.0118 floor)
+        self.sensitivity = 70  # Balanced SNR/CFAR sharpness (Page 3)
+        self.range_pct = 85    # Reach / Distance energy gate 15-100% (Page 4)
+        self.min_speed_hz = 30 # Minimum hand velocity cutoff 22-60 Hz (Page 4)
+        self._calibrated_floor = 0.004
+        self.calibrating_until = 0.0
+        self._cal_peak = 0.0
         self.enabled = False
         self.mode = 'Auto (Context-Aware)'
         self.current_context_type = 'browser'
@@ -1276,6 +1382,13 @@ class RadarEngine:
         self._buffer = np.zeros(self.window_size, dtype=np.float32)
         self._window = np.hanning(self.window_size)
         self._freqs = np.fft.rfftfreq(self.window_size, 1.0 / RATE)
+        self.noise_alpha = 0.03
+        self.last_trigger = 0.0
+        self.last_dir = ''
+        self.cooldown = 0.35
+        self.rebound_cooldown = 1.20  # Return Lockout: ignores moving hand back to chair/lap
+        self.exclusive_mode = True
+        self._load_settings()
         self._update_bins()
         
         # Adaptive 20th-percentile sliding noise floor (stays anchored on true quiet room floor, never locks up)
@@ -1283,12 +1396,6 @@ class RadarEngine:
         self.neg_noise = 0.006
         self._pos_hist: deque = deque(maxlen=48)
         self._neg_hist: deque = deque(maxlen=48)
-        self.noise_alpha = 0.03
-        self.last_trigger = 0.0
-        self.last_dir = ''
-        self.cooldown = 0.35
-        self.rebound_cooldown = 0.90  # blocks return-stroke undo while keeping consecutive flicks snappy
-        self.exclusive_mode = True
         
         # Temporal integration & impulse blanking
         # 2 frames (~42ms) for crisp flick responsiveness; keystrokes rejected via _impulse_blank_until + 1.35x asymmetry
@@ -1358,13 +1465,73 @@ class RadarEngine:
             'calibration': 'auto-cfar'
         }
 
+    def _load_settings(self):
+        try:
+            if os.path.exists(SETTINGS_FILE):
+                with open(SETTINGS_FILE, 'r', encoding='utf-8') as f:
+                    d = json.load(f)
+                if 'sensitivity' in d:
+                    self.sensitivity = max(20, min(100, int(d['sensitivity'])))
+                if 'range_pct' in d:
+                    self.range_pct = max(15, min(100, int(d['range_pct'])))
+                if 'rebound_cooldown' in d:
+                    self.rebound_cooldown = max(0.5, min(2.2, float(d['rebound_cooldown'])))
+                if 'min_speed_hz' in d:
+                    self.min_speed_hz = max(22, min(60, int(d['min_speed_hz'])))
+                if d.get('carrier_freq') in (18500.0, 19000.0, 19500.0):
+                    self.carrier_freq = float(d['carrier_freq'])
+                if d.get('mode') in MODES:
+                    self.mode = d['mode']
+                if 'calibrated_floor' in d:
+                    self._calibrated_floor = max(0.004, min(0.045, float(d['calibrated_floor'])))
+        except Exception:
+            pass
+
+    def save_settings(self):
+        try:
+            with open(SETTINGS_FILE, 'w', encoding='utf-8') as f:
+                json.dump({
+                    'sensitivity': self.sensitivity,
+                    'range_pct': self.range_pct,
+                    'rebound_cooldown': self.rebound_cooldown,
+                    'min_speed_hz': self.min_speed_hz,
+                    'carrier_freq': self.carrier_freq,
+                    'mode': self.mode,
+                    'calibrated_floor': self._calibrated_floor,
+                }, f, indent=2)
+        except Exception:
+            pass
+
+    def apply_preset(self, name: str):
+        if name == 'close':
+            self.range_pct = 45
+            self.rebound_cooldown = 1.45
+            self.min_speed_hz = 40
+        elif name == 'room':
+            self.range_pct = 98
+            self.rebound_cooldown = 0.90
+            self.min_speed_hz = 24
+        else:  # 'normal'
+            self.range_pct = 85
+            self.rebound_cooldown = 1.20
+            self.min_speed_hz = 30
+        self._calibrated_floor = 0.004
+        with self._lock:
+            self._update_bins()
+
+    def start_calibration(self, duration: float = 1.5):
+        if not self.enabled:
+            self.start()
+        self._cal_peak = 0.0
+        self.calibrating_until = time.monotonic() + duration
+
     def _update_bins(self):
         f = self._freqs
         self._carrier_bin = np.argmin(np.abs(f - self.carrier_freq))
-        # Approaching Doppler (+28 Hz to +135 Hz) — crisp 4-bin sweet spot matching natural wrist flicks
-        self._pos_bins = (f >= self.carrier_freq + 28) & (f <= self.carrier_freq + 135)
-        # Receding Doppler (-135 Hz to -28 Hz)
-        self._neg_bins = (f <= self.carrier_freq - 28) & (f >= self.carrier_freq - 135)
+        lo_df = max(22, min(60, int(getattr(self, 'min_speed_hz', 30))))
+        # Approaching & Receding Doppler bands dynamically controlled by MIN SPEED slider
+        self._pos_bins = (f >= self.carrier_freq + lo_df) & (f <= self.carrier_freq + 140)
+        self._neg_bins = (f <= self.carrier_freq - lo_df) & (f >= self.carrier_freq - 140)
         # CFAR out-of-band reference noise
         self._out_bins = ((f >= self.carrier_freq + 220) & (f <= self.carrier_freq + 600)) | \
                          ((f <= self.carrier_freq - 220) & (f >= self.carrier_freq - 600))
@@ -2012,14 +2179,32 @@ class RadarEngine:
                 self.pos_consecutive = 0
                 self.neg_consecutive = 0
 
-        # Natural Goldilocks sensitivity curve matching original responsive feel without noise triggers:
-        # @20%: 2.55x SNR, 1.80x CFAR, 0.014 energy | @70% (default): 1.78x SNR, 1.42x CFAR, 0.0096 energy | @100%: 1.35x SNR, 1.20x CFAR, 0.007 energy
+        # Room Calibration sampling window (1.5s baseline measurement -> auto-tunes Reach above idle/chair floor)
+        is_calibrating = (self.calibrating_until > 0.0)
+        if is_calibrating:
+            if now < self.calibrating_until:
+                self._cal_peak = max(self._cal_peak, pos_energy, neg_energy)
+            else:
+                self.calibrating_until = 0.0
+                target_floor = max(0.008, min(0.042, self._cal_peak * 1.40))
+                self._calibrated_floor = target_floor
+                # Reflect calibrated floor cleanly onto Reach slider (15..100%)
+                r_fit = max(0.0, min(1.0, (0.045 - target_floor) / 0.037))
+                self.range_pct = int(round(15 + r_fit * 85))
+                self.save_settings()
+                self._latest['last_action'] = f'✔ Calibrated Room Floor ({self.range_pct}% Reach)'
+                self._latest['action_time'] = now
+                if self.hud:
+                    self.hud.show_action('Room Calibrated', '#30d158', 1.4, subtitle=f"Reach {self.range_pct}%")
+
+        # Independent Sensitivity (SNR/CFAR sharpness) + Reach (Physical distance / energy floor)
         s_norm = max(0.0, min(1.0, (self.sensitivity - 20.0) / 80.0))
+        r_norm = max(0.0, min(1.0, (self.range_pct - 15.0) / 85.0))
         threshold_snr = 2.55 - s_norm * 1.20
         min_cfar = 1.80 - s_norm * 0.60
-        min_energy = 0.014 - s_norm * 0.007
+        min_energy = max(self._calibrated_floor, 0.045 - r_norm * 0.037)
 
-        doppler_clean = (now >= self._impulse_blank_until)
+        doppler_clean = (not is_calibrating) and (now >= self._impulse_blank_until)
         is_approach = (
             doppler_clean and
             pos_snr >= threshold_snr and
@@ -2221,6 +2406,10 @@ class RadarEngine:
                 'alt_tab_active': self.alt_tab_active,
                 'snaps': self.snap_count,
                 'theremin_note': self.theremin_note,
+                'range_pct': self.range_pct,
+                'rebound_cooldown': self.rebound_cooldown,
+                'min_speed_hz': self.min_speed_hz,
+                'calibrating': self.calibrating_until > now,
                 'spectrum': subsampled_spec,
                 'spectrum_center': self.carrier_freq,
                 'direction': direction,
