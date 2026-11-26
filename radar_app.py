@@ -54,6 +54,40 @@ THEREMIN_SCALE = [
     (523.25, 'C5'), (622.25, 'Eb5'), (698.46, 'F5'), (783.99, 'G5'), (1046.50, 'C6'),
 ]
 
+# 21-landmark 3D anatomical hand model for Page 3 interactive 3D hand scan
+HAND3D_PTS = [
+    (0.00,  0.82,  0.00),   # 0: wrist
+    (-0.28, 0.54,  0.10),   # 1: thumb CMC
+    (-0.48, 0.26,  0.16),   # 2: thumb MCP
+    (-0.62, 0.00,  0.20),   # 3: thumb IP
+    (-0.74, -0.24, 0.24),   # 4: thumb tip
+    (-0.26, 0.14,  0.04),   # 5: index MCP
+    (-0.30, -0.24, 0.05),   # 6: index PIP
+    (-0.32, -0.52, 0.06),   # 7: index DIP
+    (-0.33, -0.76, 0.07),   # 8: index tip
+    (-0.07, 0.09,  0.00),   # 9: middle MCP
+    (-0.08, -0.32, 0.01),   # 10: middle PIP
+    (-0.08, -0.63, 0.02),   # 11: middle DIP
+    (-0.08, -0.88, 0.03),   # 12: middle tip
+    (0.13,  0.13, -0.02),   # 13: ring MCP
+    (0.16,  -0.25, -0.02),  # 14: ring PIP
+    (0.18,  -0.54, -0.01),  # 15: ring DIP
+    (0.19,  -0.78,  0.00),  # 16: ring tip
+    (0.32,  0.22, -0.05),   # 17: pinky MCP
+    (0.38,  -0.08, -0.05),  # 18: pinky PIP
+    (0.42,  -0.31, -0.04),  # 19: pinky DIP
+    (0.45,  -0.52, -0.03),  # 20: pinky tip
+]
+HAND3D_BONES = [
+    (0,1),(1,2),(2,3),(3,4),
+    (0,5),(5,6),(6,7),(7,8),
+    (0,9),(9,10),(10,11),(11,12),
+    (0,13),(13,14),(14,15),(15,16),
+    (0,17),(17,18),(18,19),(19,20),
+    (5,9),(9,13),(13,17),(1,5),
+]
+HAND3D_TIPS = {4, 8, 12, 16, 20}
+
 # Windows Virtual Key Codes
 VK_TAB = 0x09
 VK_SHIFT = 0x10
@@ -276,13 +310,20 @@ class DynamicIslandHUD:
         self.sw = 1920
         self.pad = 22  # shadow/overshoot halo margin
 
-        # Interactive hover / pin / page state (0=Media, 1=Hardware Monitor, 2=Calendar)
+        # Interactive hover / pin / page state (0=Media, 1=Hardware Monitor, 2=Calendar, 3=3D Hand & Gestures)
         self.active_page = 0
+        self.num_pages = 4
         self.hovered = False
         self.pinned_expand = False
         self._hover_exit_time = 0.0
         self._pill_bounds = (0, 0, 0, 0)
         self._btn_rects: dict[str, tuple[int, int, int, int]] = {}
+
+        # Interactive 3D hand rotation & slider drag state
+        self.hand_yaw = 0.45
+        self.hand_pitch = -0.18
+        self._drag_mode = ''
+        self._drag_last = (0, 0)
 
         # Action & expanded Live Activity card state
         self.action_until = 0.0
@@ -293,6 +334,7 @@ class DynamicIslandHUD:
         self._last_media_key = ('', '')
         self._last_render_key = None
         self._plate_cache: tuple | None = None
+        self._glow_sprites: dict[tuple, Image.Image] = {}
         self._last_err_print = 0.0
         self._font = None
         self._font_title = None
@@ -336,8 +378,24 @@ class DynamicIslandHUD:
         self._font_small = self._font
         self._font_big = self._font
 
+    def _toggle_gestures(self):
+        if self.engine.enabled:
+            self.engine.stop()
+        else:
+            self.engine.start()
+
+    def _update_sens_from_x(self, lx: int):
+        rect = self._btn_rects.get('sens_slider')
+        if not rect:
+            return
+        x1, _, x2, _ = rect
+        if x2 <= x1:
+            return
+        frac = max(0.0, min(1.0, (lx - x1) / float(x2 - x1)))
+        self.engine.sensitivity = int(round(20 + frac * 80))
+
     def _handle_click(self, lx: int, ly: int):
-        # 1. Check interactive widget buttons when expanded
+        # 1. Check interactive widget buttons & drag regions
         for name, (x1, y1, x2, y2) in list(self._btn_rects.items()):
             if x1 <= lx <= x2 and y1 <= ly <= y2:
                 if name == 'prev':
@@ -349,14 +407,54 @@ class DynamicIslandHUD:
                 elif name == 'next':
                     self.engine._action_queue.put_nowait(('media_step', {'forward': True}))
                     return
-                elif name.startswith('dot_'):
-                    idx = int(name.split('_')[1])
-                    self.active_page = idx % 3
+                elif name == 'toggle_gestures':
+                    self._toggle_gestures()
+                    return
+                elif name == 'open_settings':
+                    self.active_page = 3
                     self.pinned_expand = True
                     return
-        # Clicking elsewhere on compact pill pins open; clicking dead area toggles pin
+                elif name == 'hand_viewport':
+                    self._drag_mode = 'hand'
+                    self._drag_last = (lx, ly)
+                    self.pinned_expand = True
+                    return
+                elif name == 'sens_slider':
+                    self._drag_mode = 'sens'
+                    self._update_sens_from_x(lx)
+                    return
+                elif name == 'mode_prev':
+                    idx = MODES.index(self.engine.mode) if self.engine.mode in MODES else 0
+                    self.engine.mode = MODES[(idx - 1) % len(MODES)]
+                    self.engine._latest['mode'] = self.engine.mode
+                    return
+                elif name == 'mode_next':
+                    idx = MODES.index(self.engine.mode) if self.engine.mode in MODES else 0
+                    self.engine.mode = MODES[(idx + 1) % len(MODES)]
+                    self.engine._latest['mode'] = self.engine.mode
+                    return
+                elif name.startswith('freq_'):
+                    f = float(name.split('_')[1])
+                    self.engine.set_carrier(f)
+                    return
+                elif name.startswith('dot_'):
+                    idx = int(name.split('_')[1])
+                    self.active_page = idx % self.num_pages
+                    self.pinned_expand = True
+                    return
+        # Clicking compact pill opens expanded view
         if self.cur_h < 90:
             self.pinned_expand = True
+
+    def _handle_mouse_move(self, lx: int, ly: int):
+        if self._drag_mode == 'hand':
+            dx = lx - self._drag_last[0]
+            dy = ly - self._drag_last[1]
+            self._drag_last = (lx, ly)
+            self.hand_yaw += dx * 0.035
+            self.hand_pitch = max(-1.1, min(1.1, self.hand_pitch + dy * 0.030))
+        elif self._drag_mode == 'sens':
+            self._update_sens_from_x(lx)
 
     def _run(self):
         if sys.platform != 'win32':
@@ -437,13 +535,22 @@ class DynamicIslandHUD:
                     ly = ctypes.c_short((l >> 16) & 0xFFFF).value
                     self._handle_click(lx, ly)
                     return 0
+                if m == 0x0200 and self._drag_mode:  # WM_MOUSEMOVE while dragging 3D hand or slider
+                    lx = ctypes.c_short(l & 0xFFFF).value
+                    ly = ctypes.c_short((l >> 16) & 0xFFFF).value
+                    self._handle_mouse_move(lx, ly)
+                    return 0
+                if m == 0x0202:  # WM_LBUTTONUP
+                    self._drag_mode = ''
+                    return 0
                 if m == 0x0204:  # WM_RBUTTONDOWN -> collapse/unpin cleanly
+                    self._drag_mode = ''
                     self.pinned_expand = False
                     self.hovered = False
                     return 0
                 if m == 0x020A:  # WM_MOUSEWHEEL -> flip pages
                     delta = ctypes.c_short((w >> 16) & 0xFFFF).value
-                    self.active_page = (self.active_page + (-1 if delta > 0 else 1)) % 3
+                    self.active_page = (self.active_page + (-1 if delta > 0 else 1)) % self.num_pages
                     return 0
                 return U.DefWindowProcW(h, m, w, l)
 
@@ -493,13 +600,14 @@ class DynamicIslandHUD:
                             elif self.hovered:
                                 if self._hover_exit_time == 0.0:
                                     self._hover_exit_time = now_loop
-                                elif (now_loop - self._hover_exit_time) > 0.36:
+                                elif (now_loop - self._hover_exit_time) > 0.36 and not self._drag_mode:
                                     self.hovered = False
                                     self.pinned_expand = False
                                     self._hover_exit_time = 0.0
                         self._render_frame(U, G, POINT, SIZE, BLENDFUNCTION, BITMAPINFOHEADER)
                     except MemoryError:
                         self._plate_cache = None
+                        self._glow_sprites.clear()
                         gc.collect()
                     except Exception:
                         t_now = time.monotonic()
@@ -507,7 +615,12 @@ class DynamicIslandHUD:
                             self._last_err_print = t_now
                             traceback.print_exc()
 
-                time.sleep(0.025)
+                fast_cadence = (
+                    abs(self.w_vel) > 0.05 or abs(self.h_vel) > 0.05 or
+                    abs(self.target_w - self.cur_w) > 0.6 or abs(self.target_h - self.cur_h) > 0.6 or
+                    (self.hovered and self.active_page == 3) or bool(self._drag_mode)
+                )
+                time.sleep(0.014 if fast_cadence else 0.028)
 
             if self.hwnd:
                 U.DestroyWindow(self.hwnd)
@@ -520,23 +633,28 @@ class DynamicIslandHUD:
         return f'-{m}:{s:02d}' if negative else f'{m}:{s:02d}'
 
     def _draw_ambient_glow(self, base_img: Image.Image, px1: int, py1: int, px2: int, py2: int, rad: int, accent: tuple[int, int, int], strength: int = 72):
-        """Renders silky seamless top-left album/accent radial wash clipped inside the obsidian squircle."""
+        """Composites a pre-blurred 112x64 radial glow sprite in <0.2ms (60 FPS smooth transitions)."""
         w, h = base_img.size
-        glow = Image.new('RGBA', (w, h), (0, 0, 0, 0))
-        gdraw = ImageDraw.Draw(glow)
-        cx = px1 + int((px2 - px1) * 0.22)
-        cy = py1 + int((py2 - py1) * 0.20)
-        rx = int((px2 - px1) * 0.58)
-        ry = int((py2 - py1) * 0.72)
-        gdraw.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=(*accent, strength))
-        glow = glow.filter(ImageFilter.GaussianBlur(radius=92))
+        key = (accent, strength)
+        sprite = self._glow_sprites.get(key)
+        if sprite is None:
+            if len(self._glow_sprites) > 8:
+                self._glow_sprites.clear()
+            sw_g, sh_g = 112, 64
+            g_small = Image.new('RGBA', (sw_g, sh_g), (0, 0, 0, 0))
+            gd = ImageDraw.Draw(g_small)
+            gd.ellipse([-14, -18, 76, 48], fill=(*accent, strength))
+            sprite = g_small.filter(ImageFilter.GaussianBlur(radius=18))
+            self._glow_sprites[key] = sprite
 
-        mask = Image.new('L', (w, h), 0)
-        mdraw = ImageDraw.Draw(mask)
-        mdraw.rounded_rectangle([px1, py1, px2, py2], radius=rad, fill=255)
-        clipped = Image.new('RGBA', (w, h), (0, 0, 0, 0))
-        clipped.paste(glow, (0, 0), mask)
-        return Image.alpha_composite(base_img, clipped)
+        pw_box = max(1, px2 - px1)
+        ph_box = max(1, py2 - py1)
+        scaled = sprite.resize((pw_box, ph_box), Image.Resampling.BILINEAR)
+        mask = Image.new('L', (pw_box, ph_box), 0)
+        ImageDraw.Draw(mask).rounded_rectangle([0, 0, pw_box - 1, ph_box - 1], radius=rad, fill=255)
+        overlay = Image.new('RGBA', base_img.size, (0, 0, 0, 0))
+        overlay.paste(scaled, (px1, py1), mask)
+        return Image.alpha_composite(base_img, overlay)
 
     def _render_frame(self, U, G, POINT, SIZE, BLENDFUNCTION, BITMAPINFOHEADER):
         now = time.monotonic()
@@ -642,10 +760,22 @@ class DynamicIslandHUD:
             amp = (9.0 if is_playing else 5.0) + snr_boost * 4.0
             bars = tuple(int(max(3, min(18, base + amp * abs(math.sin(t + i * 0.92))))) for i in range(n_bars))
 
+        is_animating = (
+            abs(self.w_vel) > 0.18 or abs(self.h_vel) > 0.18 or
+            abs(self.target_w - self.cur_w) > 1.2 or abs(self.target_h - self.cur_h) > 1.2
+        )
+
+        # Gentle 3D hand auto-spin when viewing Page 3 idle
+        if full_widget and self.active_page == 3 and self._drag_mode != 'hand':
+            self.hand_yaw = (self.hand_yaw + 0.032) % (2.0 * math.pi)
+
         render_key = (
             pw, ph, mode_state, self.active_page, has_media, is_playing,
             media.get('title', ''), pos_sec_int, dur_sec_int, time_str,
             self.engine.enabled, locked, self.engine.mode, self.engine.snap_count,
+            self.engine.sensitivity, int(self.engine.carrier_freq),
+            round(self.hand_yaw, 2) if self.active_page == 3 else 0,
+            round(self.hand_pitch, 2) if self.active_page == 3 else 0,
             round(float(hw.get('cpu_pct', 0.0)), 0), round(float(hw.get('ram_used_gb', 0.0)), 1),
             bars, self.action_text if mode_state in ('toast', 'compact_action') else ''
         )
@@ -672,11 +802,26 @@ class DynamicIslandHUD:
             frac = min(1.0, max(0.0, (ph - 40.0) / 110.0))
             rad = int(round(((ph * s) * 0.5) * (1.0 - frac) + (30 * s) * frac))
 
-        use_glow = (ph >= 145 and pw >= 320 and self.active_page == 0) or (mode_state == 'toast')
-        glow_col_plate = (accent if has_media else ((48, 209, 88) if locked else (10, 132, 255))) if (ph >= 145 and self.active_page == 0) else accent
-        plate_key = (pw, ph, rad, glow_col_plate if use_glow else None)
+        use_glow = (ph >= 145 and pw >= 320 and self.active_page in (0, 3)) or (mode_state == 'toast')
+        glow_col_plate = (
+            (accent if has_media else ((48, 209, 88) if locked else (10, 132, 255)))
+            if (ph >= 145 and self.active_page == 0)
+            else ((56, 189, 248) if (ph >= 145 and self.active_page == 3) else accent)
+        )
+        plate_key = (pw, ph, rad, glow_col_plate if use_glow else None, is_animating)
         if self._plate_cache is not None and self._plate_cache[0] == plate_key:
             canvas_img = self._plate_cache[1].copy()
+        elif is_animating:
+            # 60 FPS fast spring transition path: crisp multi-step alpha shadow + fast radial sprite (no GaussianBlur!)
+            canvas_img = Image.new('RGBA', (win_w * s, win_h * s), (0, 0, 0, 0))
+            pdraw = ImageDraw.Draw(canvas_img)
+            pdraw.rounded_rectangle([px1 - 4, py1 + 6, px2 + 4, py2 + 16], radius=rad + 4, fill=(0, 0, 0, 58))
+            pdraw.rounded_rectangle([px1 - 2, py1 + 3, px2 + 2, py2 + 10], radius=rad + 2, fill=(0, 0, 0, 88))
+            pdraw.rounded_rectangle([px1, py1, px2, py2], radius=rad, fill=(10, 10, 13, 248), outline=(255, 255, 255, 32), width=2)
+            if use_glow:
+                canvas_img = self._draw_ambient_glow(canvas_img, px1, py1, px2, py2, rad, glow_col_plate, strength=68)
+                pdraw = ImageDraw.Draw(canvas_img)
+                pdraw.rounded_rectangle([px1, py1, px2, py2], radius=rad, outline=(255, 255, 255, 34), width=2)
         else:
             canvas_img = Image.new('RGBA', (win_w * s, win_h * s), (0, 0, 0, 0))
             shadow_img = Image.new('RGBA', (win_w * s, win_h * s), (0, 0, 0, 0))
@@ -771,14 +916,19 @@ class DynamicIslandHUD:
                 draw.ellipse([fill_x - kr, bar_y - kr, fill_x + kr, bar_y + kr], fill=(*glow_col, 255))
                 draw.ellipse([fill_x - 3 * s, bar_y - 3 * s, fill_x + 3 * s, bar_y + 3 * s], fill=(255, 255, 255, 255))
 
-                # Bottom Transport Row: Left App/Radar indicator + Centered Prev / Play-Pause / Next
+                # Bottom Transport Row: Left compact Gesture Toggle shortcut + Centered Prev / Play-Pause / Next
                 ctrl_y = py1 + 146 * s
-                # Left radar status pill matching Screenshot 1 bottom-left circular badge
+                # Tiny clickable shortcut button to enable/disable gesture controls directly from Page 0
                 rx_b = px1 + 34 * s
-                draw.ellipse([rx_b - 13 * s, ctrl_y - 13 * s, rx_b + 13 * s, ctrl_y + 13 * s], fill=(24, 25, 30, 255), outline=(*glow_col, 160), width=2)
-                draw.text((rx_b, ctrl_y), 'R', fill=(240, 240, 245, 255), font=self._font_sub, anchor='mm')
-                dot_c = (48, 209, 88) if (self.engine.enabled and locked) else ((255, 159, 10) if self.engine.enabled else (120, 120, 128))
-                draw.ellipse([rx_b + 6 * s, ctrl_y + 6 * s, rx_b + 14 * s, ctrl_y + 14 * s], fill=(*dot_c, 255), outline=(10, 10, 13, 255), width=2)
+                g_ring = (48, 209, 88) if (self.engine.enabled and locked) else ((255, 159, 10) if self.engine.enabled else (95, 95, 104))
+                draw.ellipse([rx_b - 13 * s, ctrl_y - 13 * s, rx_b + 13 * s, ctrl_y + 13 * s], fill=(24, 26, 32, 255), outline=(*g_ring, 210), width=2)
+                # Mini radar wave/hand glyph inside circle
+                draw.ellipse([rx_b - 3 * s, ctrl_y - 3 * s, rx_b + 3 * s, ctrl_y + 3 * s], fill=(*g_ring, 255))
+                draw.arc([rx_b - 7 * s, ctrl_y - 7 * s, rx_b + 7 * s, ctrl_y + 7 * s], start=210, end=330, fill=(*g_ring, 220), width=2)
+                draw.arc([rx_b - 10 * s, ctrl_y - 10 * s, rx_b + 10 * s, ctrl_y + 10 * s], start=215, end=325, fill=(*g_ring, 150), width=2)
+                dot_c = (48, 209, 88) if self.engine.enabled else (110, 110, 118)
+                draw.ellipse([rx_b + 6 * s, ctrl_y + 6 * s, rx_b + 13 * s, ctrl_y + 13 * s], fill=(*dot_c, 255), outline=(10, 10, 13, 255), width=2)
+                new_btns['toggle_gestures'] = ((rx_b - 16 * s) // s, (ctrl_y - 16 * s) // s, (rx_b + 16 * s) // s, (ctrl_y + 16 * s) // s)
 
                 # Vector Transport Buttons (centered)
                 cx_ctrl = (px1 + px2 - 14 * s) // 2
@@ -850,7 +1000,7 @@ class DynamicIslandHUD:
                     if pct > 0.02:
                         draw.rounded_rectangle([bx1, by_l, int(bx1 + (bx2 - bx1) * pct), by_l + 2 * s], radius=s, fill=(*col, 245))
 
-            else:
+            elif self.active_page == 2:
                 # ══ PAGE 2: CALENDAR WIDGET (Screenshot 1 bottom match!) ══
                 cx1, cy1, cx2, cy2 = px1 + 20 * s, py1 + 18 * s, px1 + 124 * s, py2 - 18 * s
                 draw.rounded_rectangle([cx1, cy1, cx2, cy2], radius=18 * s, fill=(24, 25, 30, 255), outline=(255, 255, 255, 18), width=1)
@@ -884,7 +1034,106 @@ class DynamicIslandHUD:
                             fg = (120, 120, 128, 255) if is_past else (240, 240, 244, 255)
                             draw.text((dx, ry), str(day_num), fill=fg, font=self._font_small, anchor='mm')
 
-            # Far-right 5 vertical page dots (clickable 0..2 + subtle trailing indicators)
+            else:
+                # ══ PAGE 3: INTERACTIVE 3D HAND SCAN & GESTURE CONTROL STUDIO ══
+                vx1, vy1, vx2, vy2 = px1 + 18 * s, py1 + 18 * s, px1 + 162 * s, py2 - 18 * s
+                draw.rounded_rectangle([vx1, vy1, vx2, vy2], radius=16 * s, fill=(17, 19, 26, 255), outline=(56, 189, 248, 45), width=2)
+                new_btns['hand_viewport'] = (vx1 // s, vy1 // s, vx2 // s, vy2 // s)
+
+                # Ultrasonic holographic radar rings inside 3D scan bay
+                hcx, hcy = (vx1 + vx2) // 2, (vy1 + vy2) // 2 + 4 * s
+                scan_col = (48, 209, 88) if (self.engine.enabled and locked) else ((56, 189, 248) if self.engine.enabled else (110, 120, 136))
+                for rr, op in ((56 * s, 32), (38 * s, 44), (20 * s, 56)):
+                    draw.ellipse([hcx - rr, hcy - rr, hcx + rr, hcy + rr], outline=(*scan_col, op), width=1)
+
+                # Project 21-landmark 3D hand with live yaw/pitch rotation & Doppler Z-pulse
+                cyaw, syaw = math.cos(self.hand_yaw), math.sin(self.hand_yaw)
+                cpit, spit = math.cos(self.hand_pitch), math.sin(self.hand_pitch)
+                snr_peak = max(float(self.engine._latest.get('pos_snr', 1.0)), float(self.engine._latest.get('neg_snr', 1.0)))
+                z_boost = min(0.22, max(0.0, (snr_peak - 1.2) * 0.08)) if self.engine.enabled else 0.0
+                scale_3d = 66.0 * s * (1.0 + z_boost)
+
+                proj = []
+                for hx, hy, hz in HAND3D_PTS:
+                    # Rotate around Y (yaw) then X (pitch)
+                    x1r = hx * cyaw + hz * syaw
+                    z1r = -hx * syaw + hz * cyaw
+                    y2r = hy * cpit - z1r * spit
+                    z2r = hy * spit + z1r * cpit
+                    persp = 2.6 / max(1.0, 2.6 - z2r)
+                    sx = hcx + int(round(x1r * scale_3d * persp))
+                    sy = hcy + int(round(y2r * scale_3d * persp))
+                    proj.append((sx, sy, z2r))
+
+                # Depth-sort bones back-to-front so front fingers render cleanly over palm
+                bones_sorted = sorted(HAND3D_BONES, key=lambda b: (proj[b[0]][2] + proj[b[1]][2]) * 0.5)
+                for a, b in bones_sorted:
+                    x_a, y_a, z_a = proj[a]
+                    x_b, y_b, z_b = proj[b]
+                    depth_f = max(0.35, min(1.0, 0.72 + (z_a + z_b) * 0.35))
+                    alpha_l = int(195 * depth_f)
+                    draw.line([(x_a, y_a), (x_b, y_b)], fill=(*scan_col, alpha_l), width=3)
+
+                for j_idx, (jx, jy, jz) in sorted(enumerate(proj), key=lambda t: t[1][2]):
+                    depth_f = max(0.4, min(1.0, 0.75 + jz * 0.4))
+                    jr = (3.8 if j_idx in HAND3D_TIPS else 2.5) * s
+                    j_col = (240, 252, 255) if j_idx in HAND3D_TIPS else scan_col
+                    draw.ellipse([jx - jr, jy - jr, jx + jr, jy + jr], fill=(*j_col, int(245 * depth_f)))
+
+                draw.text((vx1 + 10 * s, vy1 + 10 * s), '3D HAND · DRAG', fill=(135, 148, 165, 220), font=self._font_small, anchor='lm')
+
+                # ── Right Panel: Complete Gesture Controls Studio ──
+                rx1, rx2 = vx2 + 12 * s, px2 - 22 * s
+                # 1. Gestures ON / OFF Power Pill
+                py_tog1, py_tog2 = py1 + 18 * s, py1 + 46 * s
+                tog_bg = (30, 145, 70, 230) if self.engine.enabled else (30, 32, 40, 255)
+                tog_out = (48, 209, 88, 220) if self.engine.enabled else (255, 255, 255, 30)
+                draw.rounded_rectangle([rx1, py_tog1, rx2, py_tog2], radius=12 * s, fill=tog_bg, outline=tog_out, width=2)
+                tog_lbl = 'Gestures: ON' if self.engine.enabled else 'Gestures: OFF'
+                draw.text((rx1 + 12 * s, (py_tog1 + py_tog2) // 2), tog_lbl, fill=(248, 248, 250, 255), font=self._font_sub, anchor='lm')
+                sw_x = (rx2 - 14 * s) if self.engine.enabled else (rx2 - 24 * s)
+                draw.rounded_rectangle([rx2 - 32 * s, py_tog1 + 6 * s, rx2 - 8 * s, py_tog2 - 6 * s], radius=8 * s, fill=(10, 12, 16, 180))
+                draw.ellipse([sw_x - 5 * s, (py_tog1 + py_tog2) // 2 - 5 * s, sw_x + 5 * s, (py_tog1 + py_tog2) // 2 + 5 * s], fill=(248, 250, 252, 255))
+                new_btns['toggle_gestures'] = (rx1 // s, py_tog1 // s, rx2 // s, py_tog2 // s)
+
+                # 2. Mode Selector Row (< Mode >)
+                my1, my2 = py1 + 54 * s, py1 + 82 * s
+                draw.rounded_rectangle([rx1, my1, rx2, my2], radius=10 * s, fill=(24, 25, 32, 255), outline=(255, 255, 255, 24), width=1)
+                m_disp = 'Auto (Context)' if 'Auto' in self.engine.mode else ('Media Control' if self.engine.mode == 'Spotify' else self.engine.mode[:15])
+                mc_y = (my1 + my2) // 2
+                draw.text((rx1 + 11 * s, mc_y), '‹', fill=(180, 184, 194, 255), font=self._font, anchor='mm')
+                draw.text(((rx1 + rx2) // 2, mc_y), m_disp, fill=(242, 244, 248, 255), font=self._font_small, anchor='mm')
+                draw.text((rx2 - 11 * s, mc_y), '›', fill=(180, 184, 194, 255), font=self._font, anchor='mm')
+                m_mid = (rx1 + rx2) // 2
+                new_btns['mode_prev'] = (rx1 // s, my1 // s, m_mid // s, my2 // s)
+                new_btns['mode_next'] = ((m_mid + 1) // s, my1 // s, rx2 // s, my2 // s)
+
+                # 3. Interactive Sensitivity Slider (20% - 100%)
+                sy1, sy2 = py1 + 90 * s, py1 + 124 * s
+                draw.text((rx1 + 2 * s, sy1 + 7 * s), 'SENSITIVITY', fill=(142, 145, 155, 255), font=self._font_small, anchor='lm')
+                draw.text((rx2 - 2 * s, sy1 + 7 * s), f"{self.engine.sensitivity}%", fill=(56, 189, 248, 255), font=self._font_small, anchor='rm')
+                tr_y = sy1 + 24 * s
+                draw.rounded_rectangle([rx1 + 2 * s, tr_y - 3 * s, rx2 - 2 * s, tr_y + 3 * s], radius=3 * s, fill=(255, 255, 255, 34))
+                s_frac = max(0.0, min(1.0, (self.engine.sensitivity - 20.0) / 80.0))
+                s_fill = int(rx1 + 2 * s + ((rx2 - rx1 - 4 * s) * s_frac))
+                draw.rounded_rectangle([rx1 + 2 * s, tr_y - 3 * s, max(rx1 + 6 * s, s_fill), tr_y + 3 * s], radius=3 * s, fill=(56, 189, 248, 255))
+                draw.ellipse([s_fill - 6 * s, tr_y - 6 * s, s_fill + 6 * s, tr_y + 6 * s], fill=(248, 250, 255, 255), outline=(56, 189, 248, 255), width=2)
+                new_btns['sens_slider'] = (rx1 // s, sy1 // s, rx2 // s, sy2 // s)
+
+                # 4. Carrier Frequency Pills (18.5k | 19.0k | 19.5k)
+                fy1, fy2 = py1 + 132 * s, py1 + 158 * s
+                pill_w = (rx2 - rx1 - 8 * s) // 3
+                for fi, (f_val, f_lbl) in enumerate(((18500.0, '18.5k'), (19000.0, '19.0k'), (19500.0, '19.5k'))):
+                    fx1 = rx1 + fi * (pill_w + 4 * s)
+                    fx2 = fx1 + pill_w
+                    is_f = (abs(self.engine.carrier_freq - f_val) < 50.0)
+                    f_bg = (56, 189, 248, 52) if is_f else (24, 25, 32, 255)
+                    f_ol = (56, 189, 248, 220) if is_f else (255, 255, 255, 22)
+                    draw.rounded_rectangle([fx1, fy1, fx2, fy2], radius=8 * s, fill=f_bg, outline=f_ol, width=1)
+                    draw.text(((fx1 + fx2) // 2, (fy1 + fy2) // 2), f_lbl, fill=(245, 248, 252, 255) if is_f else (150, 154, 165, 255), font=self._font_small, anchor='mm')
+                    new_btns[f'freq_{int(f_val)}'] = (fx1 // s, fy1 // s, fx2 // s, fy2 // s)
+
+            # Far-right 5 vertical page dots (dots 0..3 jump directly to Pages 0..3)
             dot_rx = px2 - 14 * s
             dot_cy = (py1 + py2) // 2
             for di in range(5):
@@ -893,7 +1142,7 @@ class DynamicIslandHUD:
                 dr = (3 * s) if active else (2 * s)
                 dcol = (248, 248, 250, 255) if active else (105, 105, 112, 200)
                 draw.ellipse([dot_rx - dr, dy - dr, dot_rx + dr, dy + dr], fill=dcol)
-                if di < 3:
+                if di < self.num_pages:
                     new_btns[f'dot_{di}'] = ((dot_rx - 10 * s) // s, (dy - 5 * s) // s, (dot_rx + 10 * s) // s, (dy + 5 * s) // s)
 
         elif mode_state == 'toast':
@@ -956,7 +1205,8 @@ class DynamicIslandHUD:
 
         self._btn_rects = new_btns
 
-        final = canvas_img.resize((win_w, win_h), Image.Resampling.LANCZOS)
+        resample_mode = Image.Resampling.BILINEAR if (is_animating or self._drag_mode == 'hand') else Image.Resampling.LANCZOS
+        final = canvas_img.resize((win_w, win_h), resample_mode)
         arr = np.array(final, dtype=np.uint16)
         alpha = arr[:, :, 3:4]
         arr[:, :, :3] = (arr[:, :, :3] * alpha) // 255
@@ -1028,16 +1278,16 @@ class RadarEngine:
         self._freqs = np.fft.rfftfreq(self.window_size, 1.0 / RATE)
         self._update_bins()
         
-        # Adaptive 35th-percentile sliding noise floor (immune to noise-floor lockup)
-        self.pos_noise = 0.008
-        self.neg_noise = 0.008
-        self._pos_hist: deque = deque(maxlen=32)
-        self._neg_hist: deque = deque(maxlen=32)
+        # Adaptive 20th-percentile sliding noise floor (stays anchored on true quiet room floor, never locks up)
+        self.pos_noise = 0.006
+        self.neg_noise = 0.006
+        self._pos_hist: deque = deque(maxlen=48)
+        self._neg_hist: deque = deque(maxlen=48)
         self.noise_alpha = 0.03
         self.last_trigger = 0.0
         self.last_dir = ''
-        self.cooldown = 0.38
-        self.rebound_cooldown = 1.00  # ample time for hand to relax back without triggering opposite action
+        self.cooldown = 0.35
+        self.rebound_cooldown = 0.90  # blocks return-stroke undo while keeping consecutive flicks snappy
         self.exclusive_mode = True
         
         # Temporal integration & impulse blanking
@@ -1111,10 +1361,10 @@ class RadarEngine:
     def _update_bins(self):
         f = self._freqs
         self._carrier_bin = np.argmin(np.abs(f - self.carrier_freq))
-        # Approaching Doppler (+35 Hz to +150 Hz) — catches comfortable flicks while skipping slow posture drift
-        self._pos_bins = (f >= self.carrier_freq + 35) & (f <= self.carrier_freq + 150)
-        # Receding Doppler (-150 Hz to -35 Hz)
-        self._neg_bins = (f <= self.carrier_freq - 35) & (f >= self.carrier_freq - 150)
+        # Approaching Doppler (+28 Hz to +135 Hz) — crisp 4-bin sweet spot matching natural wrist flicks
+        self._pos_bins = (f >= self.carrier_freq + 28) & (f <= self.carrier_freq + 135)
+        # Receding Doppler (-135 Hz to -28 Hz)
+        self._neg_bins = (f <= self.carrier_freq - 28) & (f >= self.carrier_freq - 135)
         # CFAR out-of-band reference noise
         self._out_bins = ((f >= self.carrier_freq + 220) & (f <= self.carrier_freq + 600)) | \
                          ((f <= self.carrier_freq - 220) & (f >= self.carrier_freq - 600))
@@ -1364,9 +1614,45 @@ class RadarEngine:
             finally:
                 self._action_queue.task_done()
 
+    def _gsmtc_action(self, action: str) -> bool:
+        """Controls active Windows GSMTC media session directly (works on YT Music/Spotify even from Desktop)."""
+        if not HAS_WINSDK:
+            return False
+        async def _send() -> bool:
+            try:
+                mgr = await MediaManager.request_async()
+                cur = mgr.get_current_session()
+                if not cur:
+                    return False
+                if action == 'play_pause':
+                    pb = cur.get_playback_info()
+                    if pb is not None and int(pb.playback_status) == 4:
+                        ok = await cur.try_pause_async()
+                        if ok:
+                            return True
+                    elif pb is not None and int(pb.playback_status) in (3, 5):
+                        ok = await cur.try_play_async()
+                        if ok:
+                            return True
+                    return bool(await cur.try_toggle_play_pause_async())
+                elif action == 'next':
+                    return bool(await cur.try_skip_next_async())
+                elif action == 'prev':
+                    return bool(await cur.try_skip_previous_async())
+            except Exception:
+                return False
+            return False
+
+        try:
+            return bool(asyncio.run(_send()))
+        except Exception:
+            return False
+
     def _do_play_pause(self):
         """Toggles Play/Pause for YouTube, YouTube Music, Spotify, VLC, or any active media."""
         if sys.platform != 'win32':
+            return
+        if self._gsmtc_action('play_pause'):
             return
         exe, raw_title = self._get_foreground_exe_and_title()
         title = raw_title.lower()
@@ -1389,6 +1675,8 @@ class RadarEngine:
         if (exe in browser_exes or any(b in title for b in ('zen browser', 'chrome', 'edge', 'firefox', 'brave'))) and 'youtube' in title:
             # Official YouTube & YouTube Music web shortcut: Shift+N (Next) / Shift+P (Prev)
             self._do_key(VK_N if forward else VK_P, shift=True)
+        elif self._gsmtc_action('next' if forward else 'prev'):
+            return
         else:
             # Global Windows SMTC hardware media key (Spotify, VLC, Apple Music, Tidal, YouTube Music desktop, etc.)
             self._do_key(VK_MEDIA_NEXT_TRACK if forward else VK_MEDIA_PREV_TRACK)
@@ -1641,15 +1929,15 @@ class RadarEngine:
         pos_energy = float(np.mean(spec[self._pos_bins])) if np.any(self._pos_bins) else 0.0
         neg_energy = float(np.mean(spec[self._neg_bins])) if np.any(self._neg_bins) else 0.0
 
-        # Out-of-band CFAR reference noise (both median and mean to catch broadband speech/typing)
+        # Out-of-band CFAR reference noise (median is immune to single-bin sidelobes, mean catches broadband hiss)
         out_slice = spec[self._out_bins] if np.any(self._out_bins) else np.array([1e-6])
         ref_noise = float(np.median(out_slice))
         out_mean = float(np.mean(out_slice))
         carrier_snr_db = 20.0 * math.log10(max(carrier_pwr, 1e-7) / max(ref_noise, 1e-7))
         carrier_detected = carrier_snr_db >= 14.0
 
-        # Strict CFAR against both out_mean and median ref_noise
-        cfar_base = max(ref_noise, out_mean, 1e-7)
+        # CFAR ratios against robust out-of-band noise
+        cfar_base = max(ref_noise, min(out_mean, ref_noise * 1.65), 1e-7)
         pos_cfar = pos_energy / cfar_base
         neg_cfar = neg_energy / cfar_base
 
@@ -1667,16 +1955,15 @@ class RadarEngine:
         else:
             self._dead_carrier_since = 0.0
 
-        # Sliding 35th-percentile background floor + instant carrier-leakage proportional floor
-        # Immune to Windows WASAPI amp ramp-up and hardware gain shifts
+        # Sliding 20th-percentile quiet baseline (never locks low, never over-inflates on casual waves)
         if now >= self._impulse_blank_until:
             self._pos_hist.append(pos_energy)
             self._neg_hist.append(neg_energy)
-        p_hist_floor = float(np.percentile(self._pos_hist, 35)) if len(self._pos_hist) >= 8 else pos_energy
-        n_hist_floor = float(np.percentile(self._neg_hist, 35)) if len(self._neg_hist) >= 8 else neg_energy
-        carrier_skirt_floor = carrier_pwr * 0.006
-        self.pos_noise = max(0.008, p_hist_floor, carrier_skirt_floor)
-        self.neg_noise = max(0.008, n_hist_floor, carrier_skirt_floor)
+        p_hist_floor = float(np.percentile(self._pos_hist, 20)) if len(self._pos_hist) >= 10 else min(self.pos_noise, pos_energy)
+        n_hist_floor = float(np.percentile(self._neg_hist, 20)) if len(self._neg_hist) >= 10 else min(self.neg_noise, neg_energy)
+        carrier_skirt_floor = carrier_pwr * 0.0035
+        self.pos_noise = max(0.004, p_hist_floor, carrier_skirt_floor)
+        self.neg_noise = max(0.004, n_hist_floor, carrier_skirt_floor)
 
         pos_snr = pos_energy / (self.pos_noise + 1e-8)
         neg_snr = neg_energy / (self.neg_noise + 1e-8)
@@ -1718,35 +2005,33 @@ class RadarEngine:
             crest = aud_peak / (med_sub + 1e-6)
             snap_hi = float(np.max(spec[self._snap_hi_bins])) if np.any(self._snap_hi_bins) else 0.0
 
-            # Mechanical keystrokes / percussive clacks spike a sharp sub-block transient
-            # Blank Doppler detection briefly (0.14s) so one key click cannot occupy both halves of the 2048 FFT buffer!
-            if aud_peak >= 0.014 and sub_ratio >= 2.3 and (aud_peak / (aud_rms + 1e-6)) >= 3.8:
-                self._impulse_blank_until = max(self._impulse_blank_until, now + 0.14)
+            # Blank Doppler ONLY on genuine mechanical keyboard/chassis clicks (low-band lp_excess thud),
+            # never on quiet air waves near the mic
+            if aud_peak >= 0.015 and sub_ratio >= 2.3 and lp_excess >= 0.003 and (lp_excess * 1.25 >= hp_excess):
+                self._impulse_blank_until = max(self._impulse_blank_until, now + 0.12)
                 self.pos_consecutive = 0
                 self.neg_consecutive = 0
 
-        # Goldilocks balanced curve: effortless 2-frame flicks at 70%, clean rejection of typing & fidgets
+        # Natural Goldilocks sensitivity curve matching original responsive feel without noise triggers:
+        # @20%: 2.55x SNR, 1.80x CFAR, 0.014 energy | @70% (default): 1.78x SNR, 1.42x CFAR, 0.0096 energy | @100%: 1.35x SNR, 1.20x CFAR, 0.007 energy
         s_norm = max(0.0, min(1.0, (self.sensitivity - 20.0) / 80.0))
-        threshold_snr = 2.95 - s_norm * 1.35  # 2.95x @ 20%, 2.11x @ 70%, 1.60x @ 100%
-        min_cfar = 2.35 - s_norm * 0.80       # 2.35x @ 20%, 1.85x @ 70%, 1.55x @ 100%
-        min_energy = 0.018 - s_norm * 0.010   # 0.018 @ 20%, 0.01175 @ 70%, 0.008 @ 100%
+        threshold_snr = 2.55 - s_norm * 1.20
+        min_cfar = 1.80 - s_norm * 0.60
+        min_energy = 0.014 - s_norm * 0.007
 
-        # Clean, directional hand-wave detection (rejects fidgets, typing, carrier skirts & return-strokes)
         doppler_clean = (now >= self._impulse_blank_until)
         is_approach = (
             doppler_clean and
             pos_snr >= threshold_snr and
-            pos_snr > (neg_snr * 1.35) and
             pos_cfar >= min_cfar and
-            pos_energy > (neg_energy * 1.35) and
+            pos_energy > (neg_energy * 1.25) and
             pos_energy > min_energy
         )
         is_recede = (
             doppler_clean and
             neg_snr >= threshold_snr and
-            neg_snr > (pos_snr * 1.35) and
             neg_cfar >= min_cfar and
-            neg_energy > (pos_energy * 1.35) and
+            neg_energy > (pos_energy * 1.25) and
             neg_energy > min_energy
         )
 
@@ -1810,6 +2095,10 @@ class RadarEngine:
                 self._snap_bg_rms = (1.0 - alpha_bg) * self._snap_bg_rms + alpha_bg * med_sub
 
             if is_snap and now >= self._typing_suppress_until:
+                # Prevent crisp snap broadband energy from leaking into Doppler wave triggers
+                self._impulse_blank_until = max(self._impulse_blank_until, now + 0.20)
+                self.pos_consecutive = 0
+                self.neg_consecutive = 0
                 if self.alt_tab_active and (now - self.last_snap_time) > 0.22:
                     # 1 snap inside Alt+Tab confirms selection immediately
                     self._pending_snap_time = 0.0
