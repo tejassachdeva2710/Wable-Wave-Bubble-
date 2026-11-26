@@ -1,7 +1,9 @@
 from __future__ import annotations
 import asyncio
+import calendar
 import ctypes
 from ctypes import wintypes
+from datetime import datetime
 import io
 import json
 import math
@@ -13,6 +15,12 @@ import webbrowser
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
+
+try:
+    import psutil
+    HAS_PSUTIL = True
+except Exception:
+    HAS_PSUTIL = False
 
 if sys.platform == 'win32':
     try:
@@ -74,73 +82,123 @@ def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
 
 
 class MediaMetadataTracker:
-    """Polls Windows GSMTC for live Now Playing song title, artist, and rounded album art."""
+    """Polls Windows GSMTC for Now Playing track, album art, timeline scrubber, and system stats."""
     def __init__(self, engine: RadarEngine):
         self.engine = engine
         self.running = True
         self._last_track_key = ('', '')
         self._cached_art: Image.Image | None = None
-        self._cached_accent: tuple[int, int, int] = (191, 90, 242)
+        self._cached_art_lg: Image.Image | None = None
+        self._cached_accent: tuple[int, int, int] = (235, 168, 72)
+        self._last_hw_poll = 0.0
         self.thread: threading.Thread | None = None
 
     def start(self):
-        if not HAS_WINSDK:
-            return
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
     def stop(self):
         self.running = False
 
-    def _make_squircle_art(self, img: Image.Image, size: int = 44) -> tuple[Image.Image, tuple[int, int, int]]:
+    def _make_squircle_art(self, img: Image.Image, size: int = 44, radius: int = 10) -> tuple[Image.Image, tuple[int, int, int]]:
         thumb = img.convert('RGBA').resize((size, size), Image.Resampling.LANCZOS)
-        # Extract vibrant accent color from center/average pixels
         small = img.convert('RGB').resize((16, 16), Image.Resampling.BILINEAR)
         px = np.array(small, dtype=np.float32).reshape(-1, 3)
-        # Prefer saturated colors over pure dark/white
         sat = px.max(axis=1) - px.min(axis=1)
         bright = px.mean(axis=1)
         scores = sat + (bright * 0.25)
         best = px[int(np.argmax(scores))]
-        r, g, b = int(max(80, min(255, best[0]))), int(max(80, min(255, best[1]))), int(max(80, min(255, best[2])))
-        if max(r, g, b) < 120:
-            r, g, b = 191, 90, 242
+        r, g, b = int(max(90, min(255, best[0]))), int(max(90, min(255, best[1]))), int(max(90, min(255, best[2])))
+        if max(r, g, b) < 130:
+            r, g, b = 235, 168, 72
 
         mask = Image.new('L', (size, size), 0)
         mdraw = ImageDraw.Draw(mask)
-        mdraw.rounded_rectangle([0, 0, size - 1, size - 1], radius=10, fill=255)
+        mdraw.rounded_rectangle([0, 0, size - 1, size - 1], radius=radius, fill=255)
         out = Image.new('RGBA', (size, size), (0, 0, 0, 0))
         out.paste(thumb, (0, 0), mask)
         return out, (r, g, b)
 
+    def _friendly_source(self, app_id: str) -> str:
+        low = (app_id or '').lower()
+        if 'spotify' in low:
+            return 'Spotify'
+        if 'zen' in low:
+            return 'Zen Browser'
+        if 'chrome' in low:
+            return 'Chrome'
+        if 'msedge' in low or 'edge' in low:
+            return 'Edge'
+        if 'firefox' in low:
+            return 'Firefox'
+        if 'vlc' in low:
+            return 'VLC'
+        if 'apple' in low or 'itunes' in low:
+            return 'Apple Music'
+        clean = (app_id or '').split('!')[0].replace('.exe', '').strip()
+        return clean.title() if clean else 'Media'
+
+    def _poll_hardware(self):
+        now = time.monotonic()
+        if (now - self._last_hw_poll) < 0.85:
+            return
+        self._last_hw_poll = now
+        if HAS_PSUTIL:
+            try:
+                cpu = float(psutil.cpu_percent(interval=None))
+                vm = psutil.virtual_memory()
+                self.engine.hw_telemetry = {
+                    'cpu_pct': round(cpu, 1),
+                    'ram_used_gb': round(vm.used / (1024 ** 3), 1),
+                    'ram_total_gb': round(vm.total / (1024 ** 3), 1),
+                    'ram_pct': round(vm.percent, 1),
+                }
+            except Exception:
+                pass
+
     async def _poll_once(self, mgr):
         cur = mgr.get_current_session()
         if not cur:
-            self.engine.media_now_playing = {'playing': False}
+            self.engine.media_now_playing = {'has_session': False, 'playing': False}
             return
         pb = cur.get_playback_info()
-        # 4 == Playing
-        is_playing = (pb is not None and int(pb.playback_status) == 4)
-        if not is_playing:
-            self.engine.media_now_playing = {'playing': False}
+        status_int = int(pb.playback_status) if pb is not None else 0
+        is_playing = (status_int == 4)
+        # Keep active OR paused sessions visible on controller; hide stopped/closed (0..3 except paused=5)
+        if status_int not in (4, 5):
+            self.engine.media_now_playing = {'has_session': False, 'playing': False}
             return
 
         props = await cur.try_get_media_properties_async()
         if not props:
-            self.engine.media_now_playing = {'playing': False}
+            self.engine.media_now_playing = {'has_session': False, 'playing': False}
             return
 
         title = (props.title or '').strip()
         artist = (props.artist or '').strip()
+        album = (props.album_title or '').strip()
         if not title:
-            self.engine.media_now_playing = {'playing': False}
+            self.engine.media_now_playing = {'has_session': False, 'playing': False}
             return
+
+        pos_s = 0.0
+        dur_s = 0.0
+        try:
+            tl = cur.get_timeline_properties()
+            if tl:
+                dur_s = max(0.0, float(tl.end_time.total_seconds()) - float(tl.start_time.total_seconds()))
+                pos_s = max(0.0, float(tl.position.total_seconds()) - float(tl.start_time.total_seconds()))
+        except Exception:
+            pass
+
+        source_name = self._friendly_source(getattr(cur, 'source_app_user_model_id', '') or '')
 
         key = (title, artist)
         if key != self._last_track_key:
             self._last_track_key = key
             self._cached_art = None
-            self._cached_accent = (191, 90, 242)
+            self._cached_art_lg = None
+            self._cached_accent = (235, 168, 72)
             if props.thumbnail:
                 try:
                     stream = await props.thumbnail.open_read_async()
@@ -151,29 +209,41 @@ class MediaMetadataTracker:
                         buf = bytearray(sz)
                         reader.read_bytes(buf)
                         raw_img = Image.open(io.BytesIO(bytes(buf)))
-                        self._cached_art, self._cached_accent = self._make_squircle_art(raw_img, 44)
+                        self._cached_art, self._cached_accent = self._make_squircle_art(raw_img, 42, 10)
+                        self._cached_art_lg, _ = self._make_squircle_art(raw_img, 112, 26)
                 except Exception:
                     pass
 
         self.engine.media_now_playing = {
-            'playing': True,
+            'has_session': True,
+            'playing': is_playing,
             'title': title,
-            'artist': artist,
+            'artist': artist or source_name,
+            'album': album,
+            'source': source_name,
             'art': self._cached_art,
+            'art_lg': self._cached_art_lg,
             'accent': self._cached_accent,
+            'pos_s': pos_s,
+            'dur_s': dur_s,
+            'fetched_mono': time.monotonic(),
         }
 
     def _run(self):
         async def loop():
-            try:
-                mgr = await MediaManager.request_async()
-            except Exception:
-                return
-            while self.running:
+            mgr = None
+            if HAS_WINSDK:
                 try:
-                    await self._poll_once(mgr)
+                    mgr = await MediaManager.request_async()
                 except Exception:
-                    pass
+                    mgr = None
+            while self.running:
+                self._poll_hardware()
+                if mgr is not None:
+                    try:
+                        await self._poll_once(mgr)
+                    except Exception:
+                        pass
                 await asyncio.sleep(0.55)
 
         try:
@@ -183,7 +253,7 @@ class MediaMetadataTracker:
 
 
 class DynamicIslandHUD:
-    """Authentic Apple-style spring-animated expanding Dynamic Island overlay."""
+    """Interactive Apple-style expanding Dynamic Island overlay matching dark squircle media, hardware & calendar cards."""
     def __init__(self, engine: RadarEngine):
         self.engine = engine
         self.hwnd: int = 0
@@ -193,15 +263,23 @@ class DynamicIslandHUD:
         self._applied_visible = True
 
         # Underdamped Apple spring physics state
-        self.cur_w = 138.0
-        self.target_w = 138.0
+        self.cur_w = 212.0
+        self.target_w = 212.0
         self.w_vel = 0.0
-        self.cur_h = 30.0
-        self.target_h = 30.0
+        self.cur_h = 34.0
+        self.target_h = 34.0
         self.h_vel = 0.0
         self.y = 8
         self.sw = 1920
-        self.pad = 18  # generous shadow/overshoot halo margin
+        self.pad = 22  # shadow/overshoot halo margin
+
+        # Interactive hover / pin / page state (0=Media, 1=Hardware Monitor, 2=Calendar)
+        self.active_page = 0
+        self.hovered = False
+        self.pinned_expand = False
+        self._hover_exit_time = 0.0
+        self._pill_bounds = (0, 0, 0, 0)
+        self._btn_rects: dict[str, tuple[int, int, int, int]] = {}
 
         # Action & expanded Live Activity card state
         self.action_until = 0.0
@@ -212,8 +290,10 @@ class DynamicIslandHUD:
         self._last_media_key = ('', '')
         self._last_render_key = None
         self._font = None
+        self._font_title = None
         self._font_sub = None
         self._font_small = None
+        self._font_big = None
 
     def start(self):
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -226,7 +306,7 @@ class DynamicIslandHUD:
         self.action_color = color
         self.action_until = now + duration
         if expand:
-            self.expand_until = now + min(duration, 1.35)
+            self.expand_until = now + min(duration, 1.4)
 
     def set_visible(self, visible: bool):
         self.visible = visible
@@ -237,15 +317,41 @@ class DynamicIslandHUD:
     def _load_fonts(self):
         for path in (r'C:\Windows\Fonts\seguisb.ttf', r'C:\Windows\Fonts\segoeui.ttf', r'C:\Windows\Fonts\arial.ttf'):
             try:
-                self._font = ImageFont.truetype(path, 14 * 2)
+                self._font_title = ImageFont.truetype(path, 15 * 2)
+                self._font = ImageFont.truetype(path, 13 * 2)
                 self._font_sub = ImageFont.truetype(path, 11 * 2)
-                self._font_small = ImageFont.truetype(path, 11 * 2)
+                self._font_small = ImageFont.truetype(path, 10 * 2)
+                self._font_big = ImageFont.truetype(path, 42 * 2)
                 return
             except Exception:
                 pass
         self._font = ImageFont.load_default()
+        self._font_title = self._font
         self._font_sub = self._font
         self._font_small = self._font
+        self._font_big = self._font
+
+    def _handle_click(self, lx: int, ly: int):
+        # 1. Check interactive widget buttons when expanded
+        for name, (x1, y1, x2, y2) in list(self._btn_rects.items()):
+            if x1 <= lx <= x2 and y1 <= ly <= y2:
+                if name == 'prev':
+                    self.engine._action_queue.put_nowait(('media_step', {'forward': False}))
+                    return
+                elif name == 'play_pause':
+                    self.engine._action_queue.put_nowait(('play_pause', {}))
+                    return
+                elif name == 'next':
+                    self.engine._action_queue.put_nowait(('media_step', {'forward': True}))
+                    return
+                elif name.startswith('dot_'):
+                    idx = int(name.split('_')[1])
+                    self.active_page = idx % 3
+                    self.pinned_expand = True
+                    return
+        # Clicking elsewhere on compact pill pins open; clicking dead area toggles pin
+        if self.cur_h < 90:
+            self.pinned_expand = True
 
     def _run(self):
         if sys.platform != 'win32':
@@ -293,7 +399,26 @@ class DynamicIslandHUD:
 
             U.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
             U.DefWindowProcW.restype = ctypes.c_longlong
-            proc = WNDPROC(lambda h, m, w, l: U.DefWindowProcW(h, m, w, l))
+
+            def wnd_proc(h, m, w, l):
+                if m == 0x0021:  # WM_MOUSEACTIVATE -> MA_NOACTIVATE (never steal focus!)
+                    return 3
+                if m == 0x0201:  # WM_LBUTTONDOWN
+                    lx = ctypes.c_short(l & 0xFFFF).value
+                    ly = ctypes.c_short((l >> 16) & 0xFFFF).value
+                    self._handle_click(lx, ly)
+                    return 0
+                if m == 0x0204:  # WM_RBUTTONDOWN -> collapse/unpin cleanly
+                    self.pinned_expand = False
+                    self.hovered = False
+                    return 0
+                if m == 0x020A:  # WM_MOUSEWHEEL -> flip pages
+                    delta = ctypes.c_short((w >> 16) & 0xFFFF).value
+                    self.active_page = (self.active_page + (-1 if delta > 0 else 1)) % 3
+                    return 0
+                return U.DefWindowProcW(h, m, w, l)
+
+            proc = WNDPROC(wnd_proc)
             hinst = K.GetModuleHandleW(None)
             cls_name = f'AppleRadarIsland_{id(self)}'
             wc = WNDCLASSEXW()
@@ -304,19 +429,19 @@ class DynamicIslandHUD:
             U.RegisterClassExW(ctypes.byref(wc))
 
             WS_EX_LAYERED = 0x00080000
-            WS_EX_TRANSPARENT = 0x00000020
             WS_EX_TOOLWINDOW = 0x00000080
             WS_EX_TOPMOST = 0x00000008
             WS_EX_NOACTIVATE = 0x08000000
             WS_POPUP = 0x80000000
 
             self.hwnd = U.CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-                cls_name, '', WS_POPUP, 0, 0, 200, 60, None, None, hinst, None
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                cls_name, '', WS_POPUP, 0, 0, 220, 60, None, None, hinst, None
             )
             U.ShowWindow(self.hwnd, 8)  # SW_SHOWNA
 
             msg = MSG()
+            cur_pt = POINT()
             while self.running:
                 while U.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
                     U.TranslateMessage(ctypes.byref(msg))
@@ -327,6 +452,21 @@ class DynamicIslandHUD:
                     U.ShowWindow(self.hwnd, 8 if self.visible else 0)
 
                 if self.visible:
+                    # Smooth hover tracking against active pill bounds
+                    now_loop = time.monotonic()
+                    if U.GetCursorPos(ctypes.byref(cur_pt)):
+                        x1, y1, x2, y2 = self._pill_bounds
+                        inside = (x1 - 8 <= cur_pt.x <= x2 + 8) and (y1 - 6 <= cur_pt.y <= y2 + 12)
+                        if inside:
+                            self.hovered = True
+                            self._hover_exit_time = 0.0
+                        elif self.hovered:
+                            if self._hover_exit_time == 0.0:
+                                self._hover_exit_time = now_loop
+                            elif (now_loop - self._hover_exit_time) > 0.36:
+                                self.hovered = False
+                                self.pinned_expand = False
+                                self._hover_exit_time = 0.0
                     self._render_frame(U, G, POINT, SIZE, BLENDFUNCTION, BITMAPINFOHEADER)
 
                 time.sleep(0.020)
@@ -336,106 +476,95 @@ class DynamicIslandHUD:
         except Exception as e:
             print(f'DynamicIslandHUD error: {e}')
 
+    def _fmt_mmss(self, sec: float, negative: bool = False) -> str:
+        s_int = max(0, int(round(sec)))
+        m, s = divmod(s_int, 60)
+        return f'-{m}:{s:02d}' if negative else f'{m}:{s:02d}'
+
+    def _draw_ambient_glow(self, base_img: Image.Image, px1: int, py1: int, px2: int, py2: int, rad: int, accent: tuple[int, int, int], strength: int = 72):
+        """Renders silky seamless top-left album/accent radial wash clipped inside the obsidian squircle."""
+        w, h = base_img.size
+        glow = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+        gdraw = ImageDraw.Draw(glow)
+        cx = px1 + int((px2 - px1) * 0.22)
+        cy = py1 + int((py2 - py1) * 0.20)
+        rx = int((px2 - px1) * 0.58)
+        ry = int((py2 - py1) * 0.72)
+        gdraw.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=(*accent, strength))
+        glow = glow.filter(ImageFilter.GaussianBlur(radius=92))
+
+        mask = Image.new('L', (w, h), 0)
+        mdraw = ImageDraw.Draw(mask)
+        mdraw.rounded_rectangle([px1, py1, px2, py2], radius=rad, fill=255)
+        clipped = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+        clipped.paste(glow, (0, 0), mask)
+        return Image.alpha_composite(base_img, clipped)
+
     def _render_frame(self, U, G, POINT, SIZE, BLENDFUNCTION, BITMAPINFOHEADER):
         now = time.monotonic()
-        mode_state = 'standby'
-        art_img = None
-        subtitle = ''
-        is_expanded = False
+        mode_state = 'compact'
         media = getattr(self.engine, 'media_now_playing', None) or {}
+        has_media = bool(media.get('has_session') and media.get('title'))
+        is_playing = bool(media.get('playing'))
+        accent = media.get('accent', (235, 168, 72)) if has_media else (48, 209, 88)
 
-        # Automatically trigger Apple track-change expand animation when song changes
-        mkey = (media.get('title', ''), media.get('artist', '')) if media.get('playing') else ('', '')
+        # Trigger subtle expand pulse on new song change
+        mkey = (media.get('title', ''), media.get('artist', '')) if is_playing else ('', '')
         if mkey[0] and mkey != self._last_media_key:
             self._last_media_key = mkey
             if now >= self.action_until:
                 self.action_text = mkey[0]
                 self.action_subtitle = mkey[1] or 'Now Playing'
-                acc = media.get('accent', (191, 90, 242))
+                acc = media.get('accent', (235, 168, 72))
                 self.action_color = f'#{acc[0]:02x}{acc[1]:02x}{acc[2]:02x}'
-                self.action_until = now + 2.1
-                self.expand_until = now + 1.9
+                self.action_until = now + 1.8
+                self.expand_until = now + 1.5
         elif not mkey[0]:
             self._last_media_key = ('', '')
 
-        if now < self.action_until:
-            cur_text = self.action_text
-            subtitle = self.action_subtitle
-            accent = _hex_to_rgb(self.action_color)
-            if media.get('playing') and (media.get('title') == cur_text or 'Play' in cur_text or 'Track' in cur_text):
-                art_img = media.get('art')
-            is_expanded = now < self.expand_until
-            if is_expanded:
-                max_len = max(len(cur_text), len(subtitle))
-                self.target_w = max(275.0, min(355.0, 132.0 + max_len * 7.2))
-                self.target_h = 62.0
-            else:
-                self.target_w = max(210.0, min(300.0, 96.0 + len(cur_text) * 7.4))
-                self.target_h = 38.0
-            mode_state = 'action'
+        full_widget = self.hovered or self.pinned_expand
+        if full_widget:
+            self.target_w = 388.0
+            self.target_h = 182.0
+            mode_state = 'widget'
         elif self.engine.alt_tab_active:
             cur_text = 'App Switcher'
             subtitle = 'Wave to cycle · 1 Snap picks'
-            accent = (255, 159, 10)  # Apple Orange
-            self.target_w = 295.0
-            self.target_h = 60.0
-            is_expanded = True
-            mode_state = 'alttab'
-        elif not self.engine.enabled:
-            if media.get('playing') and media.get('title'):
-                title = media['title']
-                cur_text = title[:21] + ('…' if len(title) > 21 else '')
-                accent = media.get('accent', (191, 90, 242))
-                art_img = media.get('art')
-                self.target_w = max(190.0, min(265.0, (102.0 if art_img else 84.0) + len(cur_text) * 7.2))
-                self.target_h = 35.0
-                mode_state = 'media'
+            accent = (255, 159, 10)
+            self.target_w = 292.0
+            self.target_h = 58.0
+            mode_state = 'toast'
+        elif now < self.action_until:
+            cur_text = self.action_text
+            subtitle = self.action_subtitle
+            accent = _hex_to_rgb(self.action_color)
+            if now < self.expand_until:
+                max_len = max(len(cur_text), len(subtitle))
+                self.target_w = max(272.0, min(350.0, 128.0 + max_len * 7.2))
+                self.target_h = 60.0
+                mode_state = 'toast'
             else:
-                cur_text = 'Radar Off'
-                accent = (142, 142, 147)
-                self.target_w = 138.0
-                self.target_h = 30.0
-                mode_state = 'standby'
-        elif self.engine.mode == 'Air Theremin':
-            cur_text = getattr(self.engine, 'theremin_note', 'Air Theremin')
-            accent = (100, 210, 255)
-            theremin_active = cur_text != 'Air Theremin'
-            if theremin_active:
-                subtitle = 'Cosmic C-Minor Synth'
-                self.target_w = 278.0
-                self.target_h = 56.0
-                is_expanded = True
-            else:
-                self.target_w = 225.0
+                self.target_w = max(205.0, min(285.0, 94.0 + len(cur_text) * 7.4))
                 self.target_h = 36.0
-            mode_state = 'theremin'
-        elif media.get('playing') and media.get('title') and self.engine.current_context_type in ('media', 'desktop'):
-            title = media['title']
-            cur_text = title[:22] + ('…' if len(title) > 22 else '')
-            accent = media.get('accent', (191, 90, 242))
-            art_img = media.get('art')
-            self.target_w = max(195.0, min(275.0, (104.0 if art_img else 84.0) + len(cur_text) * 7.3))
-            self.target_h = 36.0
-            mode_state = 'media'
+                mode_state = 'compact_action'
+        elif self.engine.enabled and self.engine.mode == 'Air Theremin' and getattr(self.engine, 'theremin_note', 'Air Theremin') != 'Air Theremin':
+            cur_text = getattr(self.engine, 'theremin_note', 'Air Theremin')
+            subtitle = 'Cosmic C-Minor Synth'
+            accent = (100, 210, 255)
+            self.target_w = 280.0
+            self.target_h = 56.0
+            mode_state = 'toast'
         else:
-            if self.engine.mode == 'Auto (Context-Aware)':
-                label = getattr(self.engine, 'current_context_label', 'Active')
-            elif self.engine.mode == 'Spotify':
-                label = 'Media Control'
-            else:
-                label = self.engine.mode
-            cur_text = label
-            locked = bool(self.engine._latest.get('carrier_detected', False))
-            accent = (48, 209, 88) if locked else (255, 159, 10)
-            self.target_w = max(188.0, min(255.0, 86.0 + len(cur_text) * 7.4))
-            self.target_h = 34.0
-            mode_state = 'active'
+            # Compact obsidian pill matching Screenshot 3 bottom-right (Time/Art | Status Dot + Wave)
+            self.target_w = 236.0 if has_media else 196.0
+            self.target_h = 35.0
+            mode_state = 'compact'
 
-        # Underdamped Apple spring physics (gives crisp overshoot & settle bounce)
-        self.w_vel = (self.w_vel + (self.target_w - self.cur_w) * 0.24) * 0.65
-        self.h_vel = (self.h_vel + (self.target_h - self.cur_h) * 0.26) * 0.64
-        self.cur_w = max(110.0, self.cur_w + self.w_vel)
-        self.cur_h = max(28.0, self.cur_h + self.h_vel)
+        # Underdamped Apple spring physics
+        self.w_vel = (self.w_vel + (self.target_w - self.cur_w) * 0.25) * 0.65
+        self.h_vel = (self.h_vel + (self.target_h - self.cur_h) * 0.27) * 0.64
+        self.cur_w = max(120.0, self.cur_w + self.w_vel)
+        self.cur_h = max(30.0, self.cur_h + self.h_vel)
         if abs(self.target_w - self.cur_w) < 0.35 and abs(self.w_vel) < 0.15:
             self.cur_w = self.target_w
             self.w_vel = 0.0
@@ -446,27 +575,42 @@ class DynamicIslandHUD:
         pw = int(round(self.cur_w))
         ph = int(round(self.cur_h))
 
-        # Organic animated Apple waveform bars (6 bars when expanded, 4 bars when compact)
-        n_bars = 6 if ph >= 48 else 4
-        if mode_state == 'standby':
-            bars = (3, 4, 3, 3)
-            wave_color = (99, 99, 102)
-        elif mode_state == 'theremin':
+        # Live timeline & clock ticks in render key
+        pos_s = float(media.get('pos_s', 0.0))
+        dur_s = float(media.get('dur_s', 0.0))
+        if is_playing and dur_s > 0.0:
+            pos_s = min(dur_s, pos_s + max(0.0, now - float(media.get('fetched_mono', now))))
+        pos_sec_int = int(pos_s)
+        dur_sec_int = int(dur_s)
+
+        now_dt = datetime.now()
+        time_str = now_dt.strftime('%I:%M %p').lstrip('0')
+        hw = getattr(self.engine, 'hw_telemetry', {}) or {}
+        locked = bool(self.engine._latest.get('carrier_detected', False))
+
+        # Organic 6-bar waveform heights
+        n_bars = 6
+        if not self.engine.enabled and not is_playing:
+            bars = (3, 5, 4, 6, 4, 3)
+        elif mode_state == 'toast' and self.engine.mode == 'Air Theremin':
             env = min(1.0, getattr(self.engine, '_theremin_env', 0.0) / 0.22)
             t = now * 11.0
-            max_bh = 20 if ph >= 48 else 14
-            bars = tuple(int(max(4, min(max_bh, 4.0 + env * (max_bh - 4) * abs(math.sin(t + i * 0.95))))) for i in range(n_bars))
-            wave_color = (100, 210, 255)
+            bars = tuple(int(max(4, min(20, 4.0 + env * 16.0 * abs(math.sin(t + i * 0.95))))) for i in range(n_bars))
         else:
             snr_boost = min(1.0, max(0.0, (max(self.engine._latest.get('pos_snr', 1.0), self.engine._latest.get('neg_snr', 1.0)) - 1.0) / 1.6))
-            t = now * (9.5 if mode_state in ('action', 'alttab', 'media') else 4.5)
-            max_bh = 22 if ph >= 48 else 14
-            base = (8.0 if ph >= 48 else 5.5) if mode_state in ('action', 'alttab', 'media') else (4.0 + snr_boost * 6.0)
-            amp = (9.0 if ph >= 48 else 4.5) + snr_boost * 4.5
-            bars = tuple(int(max(3, min(max_bh, base + amp * abs(math.sin(t + i * 0.88))))) for i in range(n_bars))
-            wave_color = accent if mode_state in ('action', 'alttab', 'media') else (10, 132, 255)
+            speed = 8.5 if (is_playing or mode_state in ('toast', 'widget')) else 4.0
+            t = now * speed
+            base = 6.0 if (is_playing or mode_state == 'toast') else (4.0 + snr_boost * 5.0)
+            amp = (9.0 if is_playing else 5.0) + snr_boost * 4.0
+            bars = tuple(int(max(3, min(18, base + amp * abs(math.sin(t + i * 0.92))))) for i in range(n_bars))
 
-        render_key = (pw, ph, cur_text, subtitle, accent, bars, mode_state, id(art_img) if art_img else 0)
+        render_key = (
+            pw, ph, mode_state, self.active_page, has_media, is_playing,
+            media.get('title', ''), pos_sec_int, dur_sec_int, time_str,
+            self.engine.enabled, locked, self.engine.mode, self.engine.snap_count,
+            round(float(hw.get('cpu_pct', 0.0)), 0), round(float(hw.get('ram_used_gb', 0.0)), 1),
+            bars, self.action_text if mode_state in ('toast', 'compact_action') else ''
+        )
         if render_key == self._last_render_key:
             return
         self._last_render_key = render_key
@@ -474,79 +618,299 @@ class DynamicIslandHUD:
         pad = self.pad
         win_w = pw + pad * 2
         win_h = ph + pad * 2
-        s = 2  # 2x supersampling for crisp Apple curves
+        s = 2  # 2x supersampling
+
+        x_pos = (self.sw - win_w) // 2
+        y_pos = max(0, self.y - pad + 4)
+        self._pill_bounds = (x_pos + pad, y_pos + pad - 4, x_pos + pad + pw, y_pos + pad - 4 + ph)
 
         canvas_img = Image.new('RGBA', (win_w * s, win_h * s), (0, 0, 0, 0))
         shadow_img = Image.new('RGBA', (win_w * s, win_h * s), (0, 0, 0, 0))
         sdraw = ImageDraw.Draw(shadow_img)
-        px1, py1 = pad * s, (pad - 3) * s
+        px1, py1 = pad * s, (pad - 4) * s
         px2, py2 = px1 + pw * s, py1 + ph * s
-        # Smooth Apple corner radius: full pill when compact, 25px squircle when expanded
+
+        # Smooth corner radius morph: full capsule when compact -> 30px Apple squircle when expanded
         if ph <= 40:
             rad = (ph * s) // 2
         else:
-            frac = min(1.0, max(0.0, (ph - 40.0) / 22.0))
-            rad = int(round(((ph * s) * 0.5) * (1.0 - frac) + (25 * s) * frac))
+            frac = min(1.0, max(0.0, (ph - 40.0) / 110.0))
+            rad = int(round(((ph * s) * 0.5) * (1.0 - frac) + (30 * s) * frac))
 
-        # Subtle colored ambient aura when expanded/active + soft drop shadow
-        if ph >= 44 or mode_state in ('action', 'alttab'):
-            sdraw.rounded_rectangle([px1 - 2, py1, px2 + 2, py2 + 4], radius=rad + 2, fill=(*accent, 42))
-        sdraw.rounded_rectangle([px1, py1 + 6, px2, py2 + 10], radius=rad, fill=(0, 0, 0, 125))
-        shadow_img = shadow_img.filter(ImageFilter.GaussianBlur(radius=7))
+        sdraw.rounded_rectangle([px1, py1 + 8, px2, py2 + 16], radius=rad, fill=(0, 0, 0, 145))
+        shadow_img = shadow_img.filter(ImageFilter.GaussianBlur(radius=9))
         canvas_img = Image.alpha_composite(canvas_img, shadow_img)
 
         draw = ImageDraw.Draw(canvas_img)
-        # Matte OLED Apple Dynamic Island body with whisper-thin glass rim & top specular glint
-        draw.rounded_rectangle([px1, py1, px2, py2], radius=rad, fill=(7, 7, 9, 252), outline=(255, 255, 255, 36), width=2)
-        draw.line([(px1 + rad, py1 + 2), (px2 - rad, py1 + 2)], fill=(255, 255, 255, 42), width=2)
+        # Deep obsidian dark glass shell (Screenshots 1, 2, 3)
+        draw.rounded_rectangle([px1, py1, px2, py2], radius=rad, fill=(10, 10, 13, 248), outline=(255, 255, 255, 32), width=2)
 
-        cy = (py1 + py2) // 2
-        expanded_layout = (ph >= 48 and bool(subtitle or art_img is not None))
+        new_btns: dict[str, tuple[int, int, int, int]] = {}
 
-        if art_img is not None:
-            if ph >= 48:
-                art_draw = art_img.resize((38 * s, 38 * s), Image.Resampling.LANCZOS)
-                aw, ah = art_draw.size
-                canvas_img.paste(art_draw, (px1 + 12 * s, cy - ah // 2), art_draw)
+        if ph >= 145 and pw >= 320:
+            # ══ FULL INTERACTIVE EXPANDED WIDGET (388x182) ══
+            if self.active_page == 0:
+                glow_col = accent if has_media else ((48, 209, 88) if locked else (10, 132, 255))
+                canvas_img = self._draw_ambient_glow(canvas_img, px1, py1, px2, py2, rad, glow_col, strength=85)
                 draw = ImageDraw.Draw(canvas_img)
-                text_x = px1 + 12 * s + aw + 10 * s
+                # Subtle inner top glass hairline
+                draw.rounded_rectangle([px1, py1, px2, py2], radius=rad, outline=(255, 255, 255, 34), width=2)
+
+                # Top-left 58x58 rounded album art + tiny bottom-right source badge
+                ax, ay, asz = px1 + 22 * s, py1 + 20 * s, 56 * s
+                art_lg = media.get('art_lg') if has_media else None
+                if art_lg is not None:
+                    art_fit = art_lg.resize((asz, asz), Image.Resampling.LANCZOS)
+                    canvas_img.paste(art_fit, (ax, ay), art_fit)
+                    draw = ImageDraw.Draw(canvas_img)
+                else:
+                    # Sleek Radar dark squircle artwork fallback
+                    draw.rounded_rectangle([ax, ay, ax + asz, ay + asz], radius=14 * s, fill=(22, 24, 30, 255), outline=(*glow_col, 140), width=2)
+                    cx_a, cy_a = ax + asz // 2, ay + asz // 2
+                    for rr, al in ((18 * s, 80), (11 * s, 150), (5 * s, 255)):
+                        draw.ellipse([cx_a - rr, cy_a - rr, cx_a + rr, cy_a + rr], outline=(*glow_col, al) if rr > 6 * s else None, fill=(*glow_col, al) if rr <= 6 * s else None, width=2)
+
+                # Tiny overlapping app source badge at bottom-right of album art
+                src_name = media.get('source', 'Radar') if has_media else 'Radar'
+                badge_col = (30, 215, 96) if 'Spotify' in src_name else ((255, 69, 58) if 'YouTube' in src_name else ((56, 189, 248) if has_media else glow_col))
+                bx_s, by_s, br_s = ax + asz - 4 * s, ay + asz - 4 * s, 9 * s
+                draw.ellipse([bx_s - br_s - 2, by_s - br_s - 2, bx_s + br_s + 2, by_s + br_s + 2], fill=(10, 10, 13, 255))
+                draw.ellipse([bx_s - br_s, by_s - br_s, bx_s + br_s, by_s + br_s], fill=(*badge_col, 255))
+                draw.text((bx_s, by_s), src_name[0].upper(), fill=(10, 10, 13, 255), font=self._font_small, anchor='mm')
+
+                # Track Metadata (Title, Artist, Playing from Source)
+                tx = ax + asz + 14 * s
+                if has_media:
+                    t_str = media['title'][:22] + ('…' if len(media['title']) > 22 else '')
+                    a_str = media['artist'][:26] + ('…' if len(media['artist']) > 26 else '')
+                    s_str = f"Playing from {src_name}"
+                else:
+                    t_str = self.engine.current_context_label if self.engine.enabled else 'Acoustic Radar'
+                    a_str = f"{self.engine.mode}" if self.engine.enabled else 'Standby · Click Web UI to start'
+                    s_str = f"Carrier {int(self.engine.carrier_freq)} Hz · {'Locked' if locked else 'Idle'}"
+                draw.text((tx, ay + 11 * s), t_str, fill=(248, 248, 250, 255), font=self._font_title, anchor='lm')
+                draw.text((tx, ay + 30 * s), a_str, fill=(195, 195, 204, 255), font=self._font_sub, anchor='lm')
+                draw.text((tx, ay + 47 * s), s_str, fill=(148, 148, 158, 255), font=self._font_small, anchor='lm')
+
+                # Top-right album-tinted waveform bars (exact Midnight City / Raya layout)
+                wx0 = px2 - 58 * s
+                wy_c = ay + 24 * s
+                for idx, bh in enumerate(bars):
+                    bx = wx0 + idx * 5 * s
+                    bhs = max(4, min(18, bh)) * s
+                    draw.rounded_rectangle([bx, wy_c - bhs // 2, bx + 2 * s, wy_c + bhs // 2], radius=s, fill=(*glow_col, 240))
+
+                # Scrubber Progress Bar Row
+                bar_y = py1 + 104 * s
+                bar_x1 = px1 + 54 * s
+                bar_x2 = px2 - 68 * s
+                if has_media and dur_s > 0.0:
+                    l_tm = self._fmt_mmss(pos_s)
+                    r_tm = self._fmt_mmss(max(0.0, dur_s - pos_s), negative=True)
+                    frac_p = min(1.0, max(0.0, pos_s / dur_s))
+                else:
+                    l_tm = '19.5k' if self.engine.carrier_freq == 19500 else f"{self.engine.carrier_freq / 1000:.1f}k"
+                    snr_db = float(self.engine._latest.get('carrier_snr_db', 0.0))
+                    r_tm = f"{snr_db:.0f} dB" if self.engine.enabled else 'OFF'
+                    frac_p = min(1.0, max(0.08, snr_db / 55.0)) if self.engine.enabled else 0.0
+
+                draw.text((px1 + 22 * s, bar_y), l_tm, fill=(160, 160, 168, 255), font=self._font_small, anchor='lm')
+                draw.text((px2 - 26 * s, bar_y), r_tm, fill=(160, 160, 168, 255), font=self._font_small, anchor='rm')
+                draw.rounded_rectangle([bar_x1, bar_y - 2 * s, bar_x2, bar_y + 2 * s], radius=2 * s, fill=(255, 255, 255, 42))
+                fill_x = int(bar_x1 + (bar_x2 - bar_x1) * frac_p)
+                if fill_x > bar_x1 + 2 * s:
+                    draw.rounded_rectangle([bar_x1, bar_y - 2 * s, fill_x, bar_y + 2 * s], radius=2 * s, fill=(*glow_col, 255))
+                kr = 5 * s
+                draw.ellipse([fill_x - kr, bar_y - kr, fill_x + kr, bar_y + kr], fill=(*glow_col, 255))
+                draw.ellipse([fill_x - 3 * s, bar_y - 3 * s, fill_x + 3 * s, bar_y + 3 * s], fill=(255, 255, 255, 255))
+
+                # Bottom Transport Row: Left App/Radar indicator + Centered Prev / Play-Pause / Next
+                ctrl_y = py1 + 146 * s
+                # Left radar status pill matching Screenshot 1 bottom-left circular badge
+                rx_b = px1 + 34 * s
+                draw.ellipse([rx_b - 13 * s, ctrl_y - 13 * s, rx_b + 13 * s, ctrl_y + 13 * s], fill=(24, 25, 30, 255), outline=(*glow_col, 160), width=2)
+                draw.text((rx_b, ctrl_y), 'R', fill=(240, 240, 245, 255), font=self._font_sub, anchor='mm')
+                dot_c = (48, 209, 88) if (self.engine.enabled and locked) else ((255, 159, 10) if self.engine.enabled else (120, 120, 128))
+                draw.ellipse([rx_b + 6 * s, ctrl_y + 6 * s, rx_b + 14 * s, ctrl_y + 14 * s], fill=(*dot_c, 255), outline=(10, 10, 13, 255), width=2)
+
+                # Vector Transport Buttons (centered)
+                cx_ctrl = (px1 + px2 - 14 * s) // 2
+                prev_x = cx_ctrl - 58 * s
+                next_x = cx_ctrl + 58 * s
+
+                # Previous (|◀◀)
+                draw.rectangle([prev_x - 9 * s, ctrl_y - 7 * s, prev_x - 6 * s, ctrl_y + 7 * s], fill=(*glow_col, 220))
+                draw.polygon([(prev_x - 5 * s, ctrl_y), (prev_x + 3 * s, ctrl_y - 7 * s), (prev_x + 3 * s, ctrl_y + 7 * s)], fill=(*glow_col, 220))
+                draw.polygon([(prev_x + 2 * s, ctrl_y), (prev_x + 10 * s, ctrl_y - 7 * s), (prev_x + 10 * s, ctrl_y + 7 * s)], fill=(*glow_col, 220))
+                new_btns['prev'] = ((prev_x - 20 * s) // s, (ctrl_y - 20 * s) // s, (prev_x + 20 * s) // s, (ctrl_y + 20 * s) // s)
+
+                # Center Play / Pause Tinted Circle
+                p_r = 21 * s
+                draw.ellipse([cx_ctrl - p_r, ctrl_y - p_r, cx_ctrl + p_r, ctrl_y + p_r], fill=(*glow_col, 52))
+                if is_playing:
+                    draw.rounded_rectangle([cx_ctrl - 6 * s, ctrl_y - 8 * s, cx_ctrl - 2 * s, ctrl_y + 8 * s], radius=2, fill=(*glow_col, 255))
+                    draw.rounded_rectangle([cx_ctrl + 2 * s, ctrl_y - 8 * s, cx_ctrl + 6 * s, ctrl_y + 8 * s], radius=2, fill=(*glow_col, 255))
+                else:
+                    draw.polygon([(cx_ctrl - 5 * s, ctrl_y - 9 * s), (cx_ctrl - 5 * s, ctrl_y + 9 * s), (cx_ctrl + 9 * s, ctrl_y)], fill=(*glow_col, 255))
+                new_btns['play_pause'] = ((cx_ctrl - p_r) // s, (ctrl_y - p_r) // s, (cx_ctrl + p_r) // s, (ctrl_y + p_r) // s)
+
+                # Next (▶▶|)
+                draw.polygon([(next_x - 10 * s, ctrl_y - 7 * s), (next_x - 10 * s, ctrl_y + 7 * s), (next_x - 2 * s, ctrl_y)], fill=(*glow_col, 220))
+                draw.polygon([(next_x - 3 * s, ctrl_y - 7 * s), (next_x - 3 * s, ctrl_y + 7 * s), (next_x + 5 * s, ctrl_y)], fill=(*glow_col, 220))
+                draw.rectangle([next_x + 6 * s, ctrl_y - 7 * s, next_x + 9 * s, ctrl_y + 7 * s], fill=(*glow_col, 220))
+                new_btns['next'] = ((next_x - 20 * s) // s, (ctrl_y - 20 * s) // s, (next_x + 20 * s) // s, (ctrl_y + 20 * s) // s)
+
+            elif self.active_page == 1:
+                # ══ PAGE 1: HARDWARE & RADAR MONITOR (Screenshot 3 top-right match!) ══
+                draw.text((px1 + 22 * s, py1 + 22 * s), 'Hardware Monitor', fill=(245, 245, 247, 255), font=self._font, anchor='lm')
+                cpu_pct = float(hw.get('cpu_pct', 0.0))
+                ram_u = float(hw.get('ram_used_gb', 0.0))
+                ram_t = float(hw.get('ram_total_gb', 16.0))
+                ram_p = float(hw.get('ram_pct', 0.0))
+                c_snr = float(self.engine._latest.get('carrier_snr_db', 0.0))
+                d_cfar = max(float(self.engine._latest.get('pos_cfar', 1.0)), float(self.engine._latest.get('neg_cfar', 1.0)))
+                mode_short = 'Auto' if 'Auto' in self.engine.mode else self.engine.mode[:10]
+
+                tiles = [
+                    ('CPU', f"{cpu_pct:.0f}%", min(1.0, cpu_pct / 100.0), (50, 173, 230)),
+                    ('CARRIER', f"{c_snr:.1f} dB" if self.engine.enabled else 'OFF', min(1.0, c_snr / 55.0) if self.engine.enabled else 0.0, (48, 209, 88) if locked else (255, 159, 10)),
+                    ('RAM', f"{ram_u:.1f}/{ram_t:.0f}G", min(1.0, ram_p / 100.0), (255, 159, 10)),
+                    ('DOPPLER', f"{d_cfar:.1f}x", min(1.0, d_cfar / 5.0), (56, 189, 248)),
+                    ('MODE', mode_short, 1.0 if self.engine.enabled else 0.25, (10, 132, 255)),
+                    ('SNAPS', f"{self.engine.snap_count} armed", min(1.0, 0.35 + (self.engine.snap_count % 5) * 0.15), (191, 90, 242)),
+                ]
+                col_w = 160 * s
+                row_h = 41 * s
+                gx0 = px1 + 20 * s
+                gy0 = py1 + 40 * s
+                for idx, (lbl, val, pct, col) in enumerate(tiles):
+                    c = idx % 2
+                    r = idx // 2
+                    tx1 = gx0 + c * (col_w + 10 * s)
+                    ty1 = gy0 + r * (row_h + 7 * s)
+                    tx2 = tx1 + col_w
+                    ty2 = ty1 + row_h
+                    draw.rounded_rectangle([tx1, ty1, tx2, ty2], radius=10 * s, fill=(24, 25, 30, 255), outline=(255, 255, 255, 18), width=1)
+                    # Mini colored icon square on left
+                    ix, iy = tx1 + 14 * s, (ty1 + ty2) // 2
+                    draw.rounded_rectangle([ix - 6 * s, iy - 6 * s, ix + 6 * s, iy + 6 * s], radius=3 * s, fill=(*col, 55), outline=(*col, 220), width=1)
+                    draw.text((tx1 + 26 * s, ty1 + 11 * s), lbl, fill=(142, 142, 147, 255), font=self._font_small, anchor='lm')
+                    draw.text((tx1 + 26 * s, ty1 + 26 * s), val, fill=(245, 245, 247, 255), font=self._font_sub, anchor='lm')
+                    # Bottom progress hairline
+                    bx1, bx2 = tx1 + 10 * s, tx2 - 10 * s
+                    by_l = ty2 - 4 * s
+                    draw.rounded_rectangle([bx1, by_l, bx2, by_l + 2 * s], radius=s, fill=(255, 255, 255, 24))
+                    if pct > 0.02:
+                        draw.rounded_rectangle([bx1, by_l, int(bx1 + (bx2 - bx1) * pct), by_l + 2 * s], radius=s, fill=(*col, 245))
+
             else:
-                aw, ah = art_img.size
-                canvas_img.paste(art_img, (px1 + 10 * s, cy - ah // 2), art_img)
+                # ══ PAGE 2: CALENDAR WIDGET (Screenshot 1 bottom match!) ══
+                cx1, cy1, cx2, cy2 = px1 + 20 * s, py1 + 18 * s, px1 + 124 * s, py2 - 18 * s
+                draw.rounded_rectangle([cx1, cy1, cx2, cy2], radius=18 * s, fill=(24, 25, 30, 255), outline=(255, 255, 255, 18), width=1)
+                cm_x = (cx1 + cx2) // 2
+                draw.text((cm_x, cy1 + 18 * s), now_dt.strftime('%B'), fill=(56, 189, 248, 255), font=self._font_sub, anchor='mm')
+                draw.text((cm_x, cy1 + 33 * s), str(now_dt.year), fill=(150, 150, 158, 255), font=self._font_small, anchor='mm')
+                draw.text((cm_x, cy1 + 76 * s), str(now_dt.day), fill=(250, 250, 252, 255), font=self._font_big, anchor='mm')
+                draw.text((cm_x, cy2 - 18 * s), now_dt.strftime('%A'), fill=(170, 170, 178, 255), font=self._font_sub, anchor='mm')
+
+                # Right 7-column month grid
+                calendar.setfirstweekday(calendar.SUNDAY)
+                weeks = calendar.monthcalendar(now_dt.year, now_dt.month)
+                gx_start = cx2 + 24 * s
+                col_step = 30 * s
+                gy_hdr = py1 + 28 * s
+                for di, dname in enumerate(('S', 'M', 'T', 'W', 'T', 'F', 'S')):
+                    draw.text((gx_start + di * col_step, gy_hdr), dname, fill=(142, 142, 147, 255), font=self._font_small, anchor='mm')
+                row_step = 21 * s
+                for ri, wk in enumerate(weeks[:6]):
+                    ry = gy_hdr + 22 * s + ri * row_step
+                    for ci, day_num in enumerate(wk):
+                        if day_num == 0:
+                            continue
+                        dx = gx_start + ci * col_step
+                        if day_num == now_dt.day:
+                            hr = 10 * s
+                            draw.ellipse([dx - hr, ry - hr, dx + hr, ry + hr], fill=(56, 189, 248, 255))
+                            draw.text((dx, ry), str(day_num), fill=(10, 10, 13, 255), font=self._font_small, anchor='mm')
+                        else:
+                            is_past = day_num < now_dt.day
+                            fg = (120, 120, 128, 255) if is_past else (240, 240, 244, 255)
+                            draw.text((dx, ry), str(day_num), fill=fg, font=self._font_small, anchor='mm')
+
+            # Far-right 5 vertical page dots (clickable 0..2 + subtle trailing indicators)
+            dot_rx = px2 - 14 * s
+            dot_cy = (py1 + py2) // 2
+            for di in range(5):
+                dy = dot_cy + (di - 2) * 9 * s
+                active = (di == self.active_page)
+                dr = (3 * s) if active else (2 * s)
+                dcol = (248, 248, 250, 255) if active else (105, 105, 112, 200)
+                draw.ellipse([dot_rx - dr, dy - dr, dot_rx + dr, dy + dr], fill=dcol)
+                if di < 3:
+                    new_btns[f'dot_{di}'] = ((dot_rx - 10 * s) // s, (dy - 5 * s) // s, (dot_rx + 10 * s) // s, (dy + 5 * s) // s)
+
+        elif mode_state == 'toast':
+            # ══ COMPACT NOTIFICATION / ACTION MORPH CARD ══
+            canvas_img = self._draw_ambient_glow(canvas_img, px1, py1, px2, py2, rad, accent, strength=70)
+            draw = ImageDraw.Draw(canvas_img)
+            draw.rounded_rectangle([px1, py1, px2, py2], radius=rad, outline=(255, 255, 255, 34), width=2)
+            cy = (py1 + py2) // 2
+            art = media.get('art') if has_media else None
+            if art is not None and (cur_text == media.get('title') or 'Play' in cur_text or 'Track' in cur_text):
+                canvas_img.paste(art, (px1 + 12 * s, cy - art.size[1] // 2), art)
                 draw = ImageDraw.Draw(canvas_img)
-                text_x = px1 + 10 * s + aw + 8 * s
-        elif expanded_layout:
-            # Glowing circular Apple badge icon on the left
-            bx = px1 + 28 * s
-            br = 16 * s
-            draw.ellipse([bx - br, cy - br, bx + br, cy + br], fill=(*accent, 48), outline=(*accent, 190), width=2)
-            ir = 6 * s
-            draw.ellipse([bx - ir, cy - ir, bx + ir, cy + ir], fill=(*accent, 255))
-            text_x = px1 + 52 * s
-        else:
-            dot_x = px1 + (17 if mode_state == 'standby' else 19) * s
-            dot_r = (3.5 if mode_state == 'standby' else 4.5) * s
-            draw.ellipse([dot_x - dot_r, cy - dot_r, dot_x + dot_r, cy + dot_r], fill=(*accent, 255))
-            text_x = px1 + 31 * s
-
-        # Crisp Apple-style typography (single line compact, dual line expanded Live Activity)
-        font = self._font_small if mode_state == 'standby' else self._font
-        text_color = (174, 174, 178, 255) if mode_state == 'standby' else (248, 248, 250, 255)
-        if expanded_layout and subtitle:
+                tx = px1 + 12 * s + art.size[0] + 10 * s
+            else:
+                bx, br = px1 + 28 * s, 15 * s
+                draw.ellipse([bx - br, cy - br, bx + br, cy + br], fill=(*accent, 48), outline=(*accent, 210), width=2)
+                draw.ellipse([bx - 5 * s, cy - 5 * s, bx + 5 * s, cy + 5 * s], fill=(*accent, 255))
+                tx = px1 + 52 * s
             t_trim = cur_text[:20] + ('…' if len(cur_text) > 20 else '')
-            s_trim = subtitle[:26] + ('…' if len(subtitle) > 26 else '')
-            draw.text((text_x, cy - 8 * s), t_trim, fill=text_color, font=self._font, anchor='lm')
-            draw.text((text_x, cy + 10 * s), s_trim, fill=(158, 158, 166, 255), font=self._font_sub, anchor='lm')
-        else:
-            draw.text((text_x, cy), cur_text, fill=text_color, font=font, anchor='lm')
-
-        # Right organic Apple waveform equalizer bars
-        if mode_state != 'standby':
-            bx0 = px2 - ((12 + n_bars * 5) * s)
+            s_trim = (subtitle or '')[:26] + ('…' if len(subtitle or '') > 26 else '')
+            draw.text((tx, cy - 8 * s), t_trim, fill=(248, 248, 250, 255), font=self._font, anchor='lm')
+            draw.text((tx, cy + 9 * s), s_trim, fill=(160, 160, 168, 255), font=self._font_sub, anchor='lm')
+            bx0 = px2 - 44 * s
             for idx, bh in enumerate(bars):
                 bx = bx0 + idx * 5 * s
-                bhs = bh * s
-                draw.rounded_rectangle([bx, cy - bhs // 2, bx + 2 * s, cy + bhs // 2], radius=s, fill=(*wave_color, 240))
+                bhs = max(4, min(18, bh)) * s
+                draw.rounded_rectangle([bx, cy - bhs // 2, bx + 2 * s, cy + bhs // 2], radius=s, fill=(*accent, 240))
+
+        else:
+            # ══ COMPACT RESTING CAPSULE (Screenshot 3 bottom-right style!) ══
+            cy = (py1 + py2) // 2
+            art = media.get('art') if has_media else None
+            if mode_state == 'compact_action':
+                left_txt = cur_text[:15] + ('…' if len(cur_text) > 15 else '')
+            elif has_media:
+                t_raw = media['title']
+                left_txt = t_raw[:15] + ('…' if len(t_raw) > 15 else '')
+            else:
+                left_txt = time_str
+
+            if art is not None:
+                a_sm = art.resize((22 * s, 22 * s), Image.Resampling.LANCZOS)
+                canvas_img.paste(a_sm, (px1 + 10 * s, cy - 11 * s), a_sm)
+                draw = ImageDraw.Draw(canvas_img)
+                tx = px1 + 38 * s
+            else:
+                tx = px1 + 16 * s
+
+            draw.text((tx, cy), left_txt, fill=(242, 242, 247, 255), font=self._font_sub, anchor='lm')
+
+            # Hairline vertical separator + right status badge/dot
+            sep_x = px2 - 46 * s
+            draw.line([(sep_x, cy - 8 * s), (sep_x, cy + 8 * s)], fill=(255, 255, 255, 36), width=2)
+            dot_col = (48, 209, 88) if (self.engine.enabled and locked) else ((255, 159, 10) if self.engine.enabled else (130, 130, 138))
+            dot_x = px2 - 30 * s
+            draw.ellipse([dot_x - 4 * s, cy - 4 * s, dot_x + 4 * s, cy + 4 * s], fill=(*dot_col, 255))
+            # Mini 3-bar status wave on right
+            for bi in range(3):
+                bh_m = (bars[bi] if self.engine.enabled or is_playing else (4, 6, 4)[bi]) * s
+                bh_m = min(11 * s, bh_m)
+                bx_m = px2 - 20 * s + bi * 4 * s
+                draw.rounded_rectangle([bx_m, cy - bh_m // 2, bx_m + 2 * s, cy + bh_m // 2], radius=s, fill=(*(accent if is_playing else dot_col), 225))
+
+        self._btn_rects = new_btns
 
         final = canvas_img.resize((win_w, win_h), Image.Resampling.LANCZOS)
         arr = np.array(final, dtype=np.uint16)
@@ -558,9 +922,6 @@ class DynamicIslandHUD:
         bgra[:, :, 2] = arr[:, :, 0]
         bgra[:, :, 3] = arr[:, :, 3]
         raw = bgra.tobytes()
-
-        x_pos = (self.sw - win_w) // 2
-        y_pos = max(0, self.y - pad + 2)
 
         hdc_screen = U.GetDC(None)
         hdc_mem = G.CreateCompatibleDC(hdc_screen)
@@ -632,8 +993,9 @@ class RadarEngine:
         self.last_trigger = time.monotonic() + 1.2  # 1.2s acoustic warmup cooldown
         self.frames_needed_quick = 2
 
-        # Live GSMTC Media Now-Playing & Air Theremin state
-        self.media_now_playing: dict = {'playing': False}
+        # Live GSMTC Media Now-Playing, System Hardware & Air Theremin state
+        self.media_now_playing: dict = {'has_session': False, 'playing': False}
+        self.hw_telemetry: dict = {'cpu_pct': 0.0, 'ram_used_gb': 0.0, 'ram_total_gb': 16.0, 'ram_pct': 0.0}
         self.theremin_note = 'Air Theremin'
         self._theremin_freq = 261.63
         self._theremin_phase = 0.0
