@@ -436,8 +436,11 @@ class DynamicIslandHUD:
                     self._drag_mode = name
                     self._update_slider_from_x(name, lx)
                     return
-                elif name == 'calibrate_room':
-                    self.engine.start_calibration(1.5)
+                elif name in ('retest_env', 'calibrate_room'):
+                    self.engine.start_auto_tune()
+                    return
+                elif name == 'restore_base':
+                    self.engine.restore_baseline()
                     return
                 elif name.startswith('preset_'):
                     self.engine.apply_preset(name.split('_')[1])
@@ -800,8 +803,9 @@ class DynamicIslandHUD:
             self.engine.enabled, locked, self.engine.mode, self.engine.snap_count,
             self.engine.sensitivity, self.engine.range_pct, self.engine.rebound_cooldown,
             self.engine.min_speed_hz, int(self.engine.carrier_freq),
+            self.engine.has_baseline, self.engine.is_customized() if self.active_page == 4 else False,
             round(max(self.engine._latest.get('pos_energy', 0.0), self.engine._latest.get('neg_energy', 0.0)), 4) if self.active_page == 4 else 0,
-            int((self.engine.calibrating_until - now) * 4) if self.engine.calibrating_until > now else 0,
+            int((max(self.engine.calibrating_until, self.engine._auto_tune_until) - now) * 4) if max(self.engine.calibrating_until, self.engine._auto_tune_until) > now else 0,
             round(self.hand_yaw, 2) if self.active_page == 3 else 0,
             round(self.hand_pitch, 2) if self.active_page == 3 else 0,
             round(float(hw.get('cpu_pct', 0.0)), 0), round(float(hw.get('ram_used_gb', 0.0)), 1),
@@ -1189,18 +1193,56 @@ class DynamicIslandHUD:
                     draw.ellipse([sc_cx - ping_r, sc_cy - ping_r, sc_cx + ping_r, sc_cy + ping_r], outline=(*ping_col, 220), width=2)
                 draw.ellipse([sc_cx - 4 * s, sc_cy - 4 * s, sc_cx + 4 * s, sc_cy + 4 * s], fill=(240, 248, 255, 255))
 
-                is_cal = (self.engine.calibrating_until > now)
-                status_txt = f"Zone: ~{int(15 + r_frac * 55)} cm" if not is_cal else f"Listening {max(0.0, self.engine.calibrating_until - now):.1f}s"
-                draw.text((sc_cx, vy1 + 11 * s), status_txt, fill=(56, 189, 248, 255) if is_cal else (142, 148, 162, 255), font=self._font_small, anchor='mm')
+                is_tuning = self.engine._auto_tune_active and (self.engine._auto_tune_until > now)
+                is_cal = is_tuning or (self.engine.calibrating_until > now)
+                zone_cm = int(15 + r_frac * 55)
+                has_base = self.engine.has_baseline
+                is_custom = has_base and self.engine.is_customized()
+                if is_tuning:
+                    rem = max(0.0, self.engine._auto_tune_until - now)
+                    status_txt = f"Scan {self.engine.carrier_freq / 1000.0:.1f}k ({rem:.1f}s)"
+                    status_col = (56, 189, 248, 255)
+                elif is_cal:
+                    status_txt = f"Listening {max(0.0, self.engine.calibrating_until - now):.1f}s"
+                    status_col = (56, 189, 248, 255)
+                elif is_custom:
+                    status_txt = f"Custom • ~{zone_cm} cm"
+                    status_col = (255, 179, 64, 255)
+                elif has_base:
+                    status_txt = f"Base • ~{zone_cm} cm"
+                    status_col = (120, 224, 155, 255)
+                else:
+                    status_txt = f"Auto 1st • ~{zone_cm} cm"
+                    status_col = (142, 148, 162, 255)
+                draw.text((sc_cx, vy1 + 11 * s), status_txt, fill=status_col, font=self._font_small, anchor='mm')
 
-                # Bottom of left bay: 1-Tap Calibrate Room button
-                cb1, cb2, cby1, cby2 = vx1 + 10 * s, vx2 - 10 * s, vy2 - 30 * s, vy2 - 8 * s
+                # Bottom of left bay: Redo Env Test button + Restore Base Settings shortcut
+                gap_b = 5 * s
+                bw_tot = (vx2 - 8 * s) - (vx1 + 8 * s) - gap_b
+                bw_l = bw_tot // 2
+                cb1, cb2 = vx1 + 8 * s, vx1 + 8 * s + bw_l
+                rb1, rb2 = cb2 + gap_b, vx2 - 8 * s
+                cby1, cby2 = vy2 - 30 * s, vy2 - 8 * s
+
                 c_bg = (56, 189, 248, 65) if is_cal else (28, 32, 42, 255)
                 c_ol = (56, 189, 248, 230) if is_cal else (255, 255, 255, 34)
-                draw.rounded_rectangle([cb1, cby1, cb2, cby2], radius=9 * s, fill=c_bg, outline=c_ol, width=1)
-                c_lbl = 'Calibrating...' if is_cal else 'Calibrate Room'
+                draw.rounded_rectangle([cb1, cby1, cb2, cby2], radius=8 * s, fill=c_bg, outline=c_ol, width=1)
+                c_lbl = 'Testing...' if is_cal else 'Re-Test'
                 draw.text(((cb1 + cb2) // 2, (cby1 + cby2) // 2), c_lbl, fill=(245, 248, 252, 255), font=self._font_small, anchor='mm')
-                new_btns['calibrate_room'] = (cb1 // s, cby1 // s, cb2 // s, cby2 // s)
+                new_btns['retest_env'] = (cb1 // s, cby1 // s, cb2 // s, cby2 // s)
+
+                if is_custom:
+                    b_bg, b_ol = (255, 159, 10, 48), (255, 159, 10, 225)
+                    b_lbl, b_tcol = 'Reset Base', (255, 214, 145, 255)
+                elif has_base:
+                    b_bg, b_ol = (48, 209, 88, 28), (48, 209, 88, 130)
+                    b_lbl, b_tcol = 'On Base', (168, 240, 190, 255)
+                else:
+                    b_bg, b_ol = (24, 26, 33, 255), (255, 255, 255, 22)
+                    b_lbl, b_tcol = 'Base', (120, 126, 138, 255)
+                draw.rounded_rectangle([rb1, cby1, rb2, cby2], radius=8 * s, fill=b_bg, outline=b_ol, width=1)
+                draw.text(((rb1 + rb2) // 2, (cby1 + cby2) // 2), b_lbl, fill=b_tcol, font=self._font_small, anchor='mm')
+                new_btns['restore_base'] = (rb1 // s, cby1 // s, rb2 // s, cby2 // s)
 
                 # ── Right Panel: Environment Presets + 3 Precision Sliders ──
                 rx1, rx2 = vx2 + 12 * s, px2 - 22 * s
@@ -1366,6 +1408,15 @@ class RadarEngine:
         self._calibrated_floor = 0.004
         self.calibrating_until = 0.0
         self._cal_peak = 0.0
+        self.base_settings: dict | None = None
+        self.has_baseline: bool = False
+        self.env_label: str = 'Default'
+        self._auto_tune_active: bool = False
+        self._auto_tune_start: float = 0.0
+        self._auto_tune_until: float = 0.0
+        self._auto_tune_stage_dur: float = 0.55
+        self._auto_tune_freqs: tuple[float, ...] = (19500.0, 19000.0, 18500.0)
+        self._auto_tune_stats: dict = {}
         self.enabled = False
         self.mode = 'Auto (Context-Aware)'
         self.current_context_type = 'browser'
@@ -1484,23 +1535,82 @@ class RadarEngine:
                     self.mode = d['mode']
                 if 'calibrated_floor' in d:
                     self._calibrated_floor = max(0.004, min(0.045, float(d['calibrated_floor'])))
+                if isinstance(d.get('env_label'), str) and d['env_label']:
+                    self.env_label = d['env_label'][:32]
+                b = d.get('baseline')
+                if isinstance(b, dict) and ('range_pct' in b or 'sensitivity' in b):
+                    self.base_settings = {
+                        'sensitivity': max(20, min(100, int(b.get('sensitivity', 70)))),
+                        'range_pct': max(15, min(100, int(b.get('range_pct', 85)))),
+                        'rebound_cooldown': round(max(0.5, min(2.2, float(b.get('rebound_cooldown', 1.20)))), 2),
+                        'min_speed_hz': max(22, min(60, int(b.get('min_speed_hz', 30)))),
+                        'carrier_freq': float(b['carrier_freq']) if b.get('carrier_freq') in (18500.0, 19000.0, 19500.0) else DEFAULT_CARRIER,
+                        'calibrated_floor': round(max(0.004, min(0.045, float(b.get('calibrated_floor', 0.004)))), 5),
+                        'env_label': str(b.get('env_label', 'Auto-Tuned'))[:32],
+                        'carrier_snr_db': round(float(b.get('carrier_snr_db', 0.0)), 1),
+                    }
+                    self.has_baseline = True
         except Exception:
             pass
 
     def save_settings(self):
         try:
+            payload = {
+                'sensitivity': self.sensitivity,
+                'range_pct': self.range_pct,
+                'rebound_cooldown': round(self.rebound_cooldown, 2),
+                'min_speed_hz': self.min_speed_hz,
+                'carrier_freq': self.carrier_freq,
+                'mode': self.mode,
+                'calibrated_floor': round(self._calibrated_floor, 5),
+                'env_label': self.env_label,
+            }
+            if self.base_settings is not None:
+                payload['baseline'] = self.base_settings
             with open(SETTINGS_FILE, 'w', encoding='utf-8') as f:
-                json.dump({
-                    'sensitivity': self.sensitivity,
-                    'range_pct': self.range_pct,
-                    'rebound_cooldown': self.rebound_cooldown,
-                    'min_speed_hz': self.min_speed_hz,
-                    'carrier_freq': self.carrier_freq,
-                    'mode': self.mode,
-                    'calibrated_floor': self._calibrated_floor,
-                }, f, indent=2)
+                json.dump(payload, f, indent=2)
         except Exception:
             pass
+
+    def is_customized(self) -> bool:
+        b = self.base_settings
+        if not b:
+            return False
+        return (
+            int(self.sensitivity) != int(b['sensitivity']) or
+            int(self.range_pct) != int(b['range_pct']) or
+            abs(float(self.rebound_cooldown) - float(b['rebound_cooldown'])) > 0.02 or
+            int(self.min_speed_hz) != int(b['min_speed_hz']) or
+            abs(float(self.carrier_freq) - float(b['carrier_freq'])) > 50.0 or
+            abs(float(self._calibrated_floor) - float(b['calibrated_floor'])) > 0.0006
+        )
+
+    def restore_baseline(self) -> bool:
+        b = self.base_settings
+        if not b:
+            self.start_auto_tune()
+            return False
+        self.sensitivity = int(b['sensitivity'])
+        self.range_pct = int(b['range_pct'])
+        self.rebound_cooldown = float(b['rebound_cooldown'])
+        self.min_speed_hz = int(b['min_speed_hz'])
+        self._calibrated_floor = float(b['calibrated_floor'])
+        self.env_label = str(b.get('env_label', 'Auto-Tuned'))
+        self.calibrating_until = 0.0
+        self._auto_tune_active = False
+        self.set_carrier(float(b.get('carrier_freq', DEFAULT_CARRIER)))
+        self.save_settings()
+        with self._lock:
+            self._latest.update({
+                'range_pct': self.range_pct,
+                'rebound_cooldown': self.rebound_cooldown,
+                'min_speed_hz': self.min_speed_hz,
+                'has_baseline': True,
+                'is_customized': False,
+                'last_action': f"↺ Restored Base ({self.env_label})",
+                'action_time': time.monotonic(),
+            })
+        return True
 
     def apply_preset(self, name: str):
         if name == 'close':
@@ -1518,6 +1628,116 @@ class RadarEngine:
         self._calibrated_floor = 0.004
         with self._lock:
             self._update_bins()
+
+    def _set_probe_carrier(self, freq: float):
+        if freq in (18500.0, 19000.0, 19500.0, 20000.0):
+            self.carrier_freq = float(freq)
+            self._update_bins()
+            self._pos_hist.clear()
+            self._neg_hist.clear()
+            self._latest['carrier_freq'] = self.carrier_freq
+            self._latest['spectrum_center'] = self.carrier_freq
+
+    def _begin_auto_tune(self, now: float | None = None, stage_duration: float = 0.55):
+        t0 = time.monotonic() if now is None else now
+        self._auto_tune_stats = {f: {'snr': [], 'noise': [], 'peaks': []} for f in self._auto_tune_freqs}
+        self._auto_tune_stage_dur = max(0.15, float(stage_duration))
+        self._auto_tune_start = t0
+        self._auto_tune_until = t0 + len(self._auto_tune_freqs) * self._auto_tune_stage_dur
+        self._auto_tune_active = True
+        self.calibrating_until = self._auto_tune_until
+        self._cal_peak = 0.0
+        self._set_probe_carrier(self._auto_tune_freqs[0])
+        self._latest['calibrating'] = True
+        self._latest['last_action'] = '⚙ Scanning environment acoustics...'
+        self._latest['action_time'] = t0
+
+    def start_auto_tune(self, stage_duration: float = 0.55):
+        if not self.enabled:
+            self.start()
+        self._begin_auto_tune(stage_duration=stage_duration)
+
+    def _finish_auto_tune(self, now: float):
+        self._auto_tune_active = False
+        self.calibrating_until = 0.0
+        metrics = {}
+        for f in self._auto_tune_freqs:
+            st = self._auto_tune_stats.get(f, {})
+            snrs = st.get('snr') or []
+            noises = st.get('noise') or []
+            pks = st.get('peaks') or []
+            med_snr = float(np.median(snrs)) if snrs else 0.0
+            med_noise = float(np.median(noises)) if noises else 0.004
+            peak_e = float(np.percentile(pks, 85)) if pks else 0.004
+            metrics[f] = {'med_snr': med_snr, 'med_noise': med_noise, 'peak_e': peak_e}
+
+        # Pick strongest carrier while preferring higher inaudible frequency when clean
+        viable = [f for f in self._auto_tune_freqs if metrics[f]['med_snr'] >= 14.0]
+        if viable:
+            max_snr = max(metrics[f]['med_snr'] for f in viable)
+            stealth_gate = max(18.0, max_snr - 4.0)
+            preferred = [f for f in sorted(viable, reverse=True) if metrics[f]['med_snr'] >= stealth_gate]
+            best_freq = preferred[0] if preferred else max(viable, key=lambda f: metrics[f]['med_snr'])
+        else:
+            best_freq = max(self._auto_tune_freqs, key=lambda f: metrics[f]['med_snr'])
+            if metrics[best_freq]['med_snr'] <= 1.0:
+                best_freq = 19000.0
+
+        win = metrics[best_freq]
+        snr = win['med_snr']
+        noise = win['med_noise']
+        peak = win['peak_e']
+        target_floor = max(0.005, min(0.026, peak * 1.35))
+
+        if snr >= 34.0 or noise >= 0.011:
+            env_label = 'Close / Laptop'
+            base_range, base_rebound, base_speed, base_sens = 64, 1.35, 34, 68
+        elif snr >= 23.0:
+            env_label = 'Desk / Balanced'
+            base_range, base_rebound, base_speed, base_sens = 82, 1.20, 30, 70
+        else:
+            env_label = 'Room / Extended'
+            base_range, base_rebound, base_speed, base_sens = 92, 1.00, 26, 78
+
+        floor_range = int(round(15 + max(0.0, min(1.0, (0.045 - target_floor) / 0.037)) * 85))
+        if peak > 0.012:
+            final_range = min(base_range, floor_range)
+        else:
+            final_range = int(round(0.65 * base_range + 0.35 * floor_range))
+        final_range = max(30, min(98, final_range))
+
+        if peak > 0.015:
+            final_speed = min(46, base_speed + 6)
+            final_rebound = min(1.65, round(base_rebound + 0.15, 2))
+        else:
+            final_speed = base_speed
+            final_rebound = base_rebound
+
+        self.sensitivity = int(max(20, min(100, base_sens)))
+        self.range_pct = int(max(15, min(100, final_range)))
+        self.rebound_cooldown = float(round(max(0.50, min(2.20, final_rebound)), 2))
+        self.min_speed_hz = int(max(22, min(60, final_speed)))
+        self._calibrated_floor = float(round(target_floor, 5))
+        self.env_label = env_label
+        self._set_probe_carrier(best_freq)
+
+        self.base_settings = {
+            'sensitivity': self.sensitivity,
+            'range_pct': self.range_pct,
+            'rebound_cooldown': self.rebound_cooldown,
+            'min_speed_hz': self.min_speed_hz,
+            'carrier_freq': self.carrier_freq,
+            'calibrated_floor': self._calibrated_floor,
+            'env_label': self.env_label,
+            'carrier_snr_db': round(snr, 1),
+        }
+        self.has_baseline = True
+        self.last_trigger = now + 0.35
+        self.save_settings()
+        self._latest['last_action'] = f"✔ Auto-Tuned ({env_label} • {best_freq / 1000.0:.1f}k)"
+        self._latest['action_time'] = now
+        if self.hud:
+            self.hud.show_action('Auto-Tuned', '#30d158', 1.6, subtitle=f"{env_label} • {best_freq / 1000.0:.1f}k")
 
     def start_calibration(self, duration: float = 1.5):
         if not self.enabled:
@@ -1662,6 +1882,8 @@ class RadarEngine:
             self._latest['enabled'] = True
             self._latest['snap_state'] = 'armed'
             self._latest['error'] = ''
+            if not self.has_baseline:
+                self._begin_auto_tune(now=time.monotonic(), stage_duration=0.55)
         except Exception:
             try:
                 self._stream = sd.Stream(
@@ -1678,6 +1900,8 @@ class RadarEngine:
                 self._latest['enabled'] = True
                 self._latest['snap_state'] = 'armed'
                 self._latest['error'] = ''
+                if not self.has_baseline:
+                    self._begin_auto_tune(now=time.monotonic(), stage_duration=0.55)
             except Exception as e2:
                 self._latest['error'] = f'Audio failed to start: {e2}'
                 self._stream = None
@@ -2179,9 +2403,26 @@ class RadarEngine:
                 self.pos_consecutive = 0
                 self.neg_consecutive = 0
 
-        # Room Calibration sampling window (1.5s baseline measurement -> auto-tunes Reach above idle/chair floor)
-        is_calibrating = (self.calibrating_until > 0.0)
-        if is_calibrating:
+        # Auto-Tune 3-Carrier Environment Probe OR single-carrier Room Calibration
+        is_calibrating = (self._auto_tune_active or (self.calibrating_until > 0.0))
+        if self._auto_tune_active:
+            if now < self._auto_tune_until:
+                elapsed = max(0.0, now - self._auto_tune_start)
+                st_idx = min(len(self._auto_tune_freqs) - 1, int(elapsed / self._auto_tune_stage_dur))
+                target_f = self._auto_tune_freqs[st_idx]
+                if abs(self.carrier_freq - target_f) > 50.0:
+                    self._set_probe_carrier(target_f)
+                st_elapsed = elapsed - st_idx * self._auto_tune_stage_dur
+                settle_s = max(0.06, min(0.14, self._auto_tune_stage_dur * 0.30))
+                if st_elapsed >= settle_s:
+                    st = self._auto_tune_stats.get(target_f)
+                    if st is not None:
+                        st['snr'].append(carrier_snr_db)
+                        st['noise'].append((pos_energy + neg_energy) * 0.5)
+                        st['peaks'].append(max(pos_energy, neg_energy))
+            else:
+                self._finish_auto_tune(now)
+        elif self.calibrating_until > 0.0:
             if now < self.calibrating_until:
                 self._cal_peak = max(self._cal_peak, pos_energy, neg_energy)
             else:
@@ -2409,7 +2650,10 @@ class RadarEngine:
                 'range_pct': self.range_pct,
                 'rebound_cooldown': self.rebound_cooldown,
                 'min_speed_hz': self.min_speed_hz,
-                'calibrating': self.calibrating_until > now,
+                'calibrating': self._auto_tune_active or (self.calibrating_until > now),
+                'has_baseline': self.has_baseline,
+                'is_customized': self.is_customized(),
+                'env_label': self.env_label,
                 'spectrum': subsampled_spec,
                 'spectrum_center': self.carrier_freq,
                 'direction': direction,
