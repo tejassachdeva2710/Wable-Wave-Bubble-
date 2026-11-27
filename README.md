@@ -38,7 +38,7 @@ Hover or click the resting capsule at the top-center of your screen to spring it
 | **01** | **Media Controller** | Live Windows GSMTC Now Playing card with album-tinted ambient glow, source app badge, timeline scrubber, waveform bars, and **Previous / Play-Pause / Next** controls — plus a quick-toggle gesture pill. |
 | **02** | **Hardware & Radar Monitor** | Real-time tiles for **CPU %**, **RAM usage**, **Carrier SNR (dB)**, **Doppler CFAR**, active **Mode**, and **Finger-Snap counter**. |
 | **03** | **Calendar Widget** | Clean monthly view with highlighted active date and live day/month card. |
-| **04** | **3D Hand Gesture Deck** | Interactive draggable **21-landmark 3D wireframe hand**, master **Gestures ON/OFF** toggle, mode switcher, **Sensitivity** slider, and **18.5 / 19.0 / 19.5 kHz** carrier selector. |
+| **04** | **3D Hand Gesture Deck** | Interactive draggable **21-landmark 3D wireframe hand**, master **Gestures ON/OFF** toggle, mode switcher, **Sensitivity** slider, and **18.6 / 19.0 / 19.5 kHz** carrier selector. |
 | **05** | **Acoustic Range & Auto-Tune** | Live **Acoustic Scope** visualizer, **Close / Normal / Room** environment presets, **Reach (Distance)** gate, **Return Lockout** timer, **Min Speed (Hz)** cutoff, plus **Re-Test** and **Reset Base** controls. |
 
 > **Tip:** Scroll your mouse wheel anywhere over the expanded Dynamic Island (or click the vertical page dots) to flip between all 5 pages. Right-click to collapse immediately.
@@ -46,7 +46,7 @@ Hover or click the resting capsule at the top-center of your screen to spring it
 ---
 
 ### 2. Automatic First-Run Environment Calibration
-Every room, speaker, and microphone behaves differently. On first launch, Wable automatically sweeps **19.5 kHz**, **19.0 kHz**, and **18.5 kHz** in WASAPI Exclusive mode, measures real transducer SNR and room acoustic reflections, selects the optimal carrier frequency, saves your **Base** profile to `radar_settings.json`, and lets you customize freely—with one-click **Reset Base** or **Re-Test** anytime on Page 4.
+Every room, speaker, and microphone behaves differently. On first launch, Wable automatically sweeps **19.5 kHz**, **19.0 kHz**, and **18.6 kHz** in WASAPI Exclusive mode, measures real transducer SNR and room acoustic noise/leakage floors, calibrates sensitivity & velocity thresholds empirically, saves your **Base** profile to `radar_settings.json`, and lets you customize freely—with one-click **Reset Base** or **Re-Test** anytime on Page 4.
 
 ---
 

@@ -45,7 +45,18 @@ except Exception:
 
 RATE = 48000
 BLOCK = 1024
-DEFAULT_CARRIER = 19500.0
+CARRIER_LOW = 18562.5    # FFT bin 792 (exact integer bin -> zero spectral leakage)
+CARRIER_MID = 19031.25   # FFT bin 812 (exact integer bin -> zero spectral leakage)
+CARRIER_HIGH = 19500.0   # FFT bin 832 (exact integer bin -> zero spectral leakage)
+DEFAULT_CARRIER = CARRIER_HIGH
+
+
+def _snap_carrier(freq: float) -> float:
+    """Maps user/legacy carrier frequencies cleanly onto exact 2048-pt FFT integer bins."""
+    f = float(freq)
+    if f >= 19800.0:
+        return 19968.75  # Test/edge high carrier bin 852
+    return min((CARRIER_LOW, CARRIER_MID, CARRIER_HIGH), key=lambda c: abs(c - f))
 SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'radar_settings.json')
 MODES = ['Auto (Context-Aware)', 'Browser tabs', 'Windows Apps (Alt+Tab)', 'Spotify', 'Page scroll', 'Presentation', 'Air Theremin']
 
@@ -111,6 +122,62 @@ VK_MEDIA_PREV_TRACK = 0xB1
 VK_MEDIA_PLAY_PAUSE = 0xB3
 KEYEVENTF_KEYUP = 0x0002
 MOUSEEVENTF_WHEEL = 0x0800
+
+
+if sys.platform == 'win32':
+    class _MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ('dx', wintypes.LONG),
+            ('dy', wintypes.LONG),
+            ('mouseData', wintypes.DWORD),
+            ('dwFlags', wintypes.DWORD),
+            ('time', wintypes.DWORD),
+            ('dwExtraInfo', ctypes.c_size_t),
+        ]
+
+    class _KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ('wVk', wintypes.WORD),
+            ('wScan', wintypes.WORD),
+            ('dwFlags', wintypes.DWORD),
+            ('time', wintypes.DWORD),
+            ('dwExtraInfo', ctypes.c_size_t),
+        ]
+
+    class _HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [
+            ('uMsg', wintypes.DWORD),
+            ('wParamL', wintypes.WORD),
+            ('wParamH', wintypes.WORD),
+        ]
+
+    class _INPUT_UNION(ctypes.Union):
+        _fields_ = [('mi', _MOUSEINPUT), ('ki', _KEYBDINPUT), ('hi', _HARDWAREINPUT)]
+
+    class _INPUT(ctypes.Structure):
+        _fields_ = [('type', wintypes.DWORD), ('u', _INPUT_UNION)]
+
+    def _send_mouse_wheel(delta: int) -> bool:
+        U = ctypes.windll.user32
+        U.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
+        U.SendInput.restype = wintypes.UINT
+        inp = _INPUT()
+        inp.type = 0  # INPUT_MOUSE
+        inp.u.mi.mouseData = ctypes.c_uint32(int(delta)).value
+        inp.u.mi.dwFlags = MOUSEEVENTF_WHEEL
+        return U.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)) > 0
+
+    def _send_vk(vk: int, keyup: bool = False) -> bool:
+        U = ctypes.windll.user32
+        U.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
+        U.SendInput.restype = wintypes.UINT
+        sc = U.MapVirtualKeyW(vk, 0)
+        inp = _INPUT()
+        inp.type = 1  # INPUT_KEYBOARD
+        inp.u.ki.wVk = vk
+        inp.u.ki.wScan = sc
+        inp.u.ki.dwFlags = KEYEVENTF_KEYUP if keyup else 0
+        return U.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)) > 0
 
 
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
@@ -422,7 +489,7 @@ class DynamicIslandHUD:
         elif key == 'rebound_slider':
             self.engine.rebound_cooldown = round(0.5 + frac * 1.7, 2)
         elif key == 'speed_slider':
-            new_spd = int(round(22 + frac * 38))
+            new_spd = int(round(32 + frac * 42))
             if new_spd != self.engine.min_speed_hz:
                 self.engine.min_speed_hz = new_spd
                 with self.engine._lock:
@@ -786,10 +853,11 @@ class DynamicIslandHUD:
             target_w, target_h = 388.0, 182.0
             mode_state = 'widget'
         elif self.engine.alt_tab_active:
-            cur_text = 'App Switcher'
-            subtitle = 'Wave to cycle · 1 Snap picks'
+            cur_text = getattr(self.engine, 'alt_tab_target_name', '') or 'App Switcher'
+            subtitle = getattr(self.engine, 'alt_tab_target_sub', '') or 'Wave to cycle · 1 Snap picks'
             accent = (255, 159, 10)
-            target_w, target_h = 292.0, 58.0
+            max_len = max(len(cur_text), len(subtitle))
+            target_w, target_h = max(292.0, min(368.0, 128.0 + max_len * 6.8)), 60.0
             mode_state = 'toast'
         elif now < self.action_until:
             cur_text = self.action_text
@@ -897,7 +965,8 @@ class DynamicIslandHUD:
                 round(self.hand_yaw, 2) if active_pg == 3 else 0,
                 round(self.hand_pitch, 2) if active_pg == 3 else 0,
                 round(float(hw.get('cpu_pct', 0.0)), 0), round(float(hw.get('ram_used_gb', 0.0)), 1),
-                bars, self.action_text if mode_state in ('toast', 'compact_action') else ''
+                bars, self.engine.alt_tab_active, getattr(self.engine, 'alt_tab_target_sub', '') if self.engine.alt_tab_active else '',
+                self.action_text if mode_state in ('toast', 'compact_action') else ''
             )
             if render_key == self._last_render_key:
                 return
@@ -1285,18 +1354,18 @@ class DynamicIslandHUD:
                 draw.ellipse([s_fill - 6 * s, tr_y - 6 * s, s_fill + 6 * s, tr_y + 6 * s], fill=(248, 250, 255, 255), outline=(56, 189, 248, 255), width=2)
                 new_btns['sens_slider'] = (rx1 // s, sy1 // s, rx2 // s, sy2 // s)
 
-                # 4. Carrier Frequency Pills (18.5k | 19.0k | 19.5k)
+                # 4. Carrier Frequency Pills (18.6k | 19.0k | 19.5k)
                 fy1, fy2 = py1 + 132 * s, py1 + 158 * s
                 pill_w = (rx2 - rx1 - 8 * s) // 3
-                for fi, (f_val, f_lbl) in enumerate(((18500.0, '18.5k'), (19000.0, '19.0k'), (19500.0, '19.5k'))):
+                for fi, (f_val, f_lbl) in enumerate(((CARRIER_LOW, '18.6k'), (CARRIER_MID, '19.0k'), (CARRIER_HIGH, '19.5k'))):
                     fx1 = rx1 + fi * (pill_w + 4 * s)
                     fx2 = fx1 + pill_w
-                    is_f = (abs(self.engine.carrier_freq - f_val) < 50.0)
+                    is_f = (abs(self.engine.carrier_freq - f_val) < 120.0)
                     f_bg = (56, 189, 248, 52) if is_f else (24, 25, 32, 255)
                     f_ol = (56, 189, 248, 220) if is_f else (255, 255, 255, 22)
                     draw.rounded_rectangle([fx1, fy1, fx2, fy2], radius=8 * s, fill=f_bg, outline=f_ol, width=1)
                     draw.text(((fx1 + fx2) // 2, (fy1 + fy2) // 2), f_lbl, fill=(245, 248, 252, 255) if is_f else (150, 154, 165, 255), font=self._font_small, anchor='mm')
-                    new_btns[f'freq_{int(f_val)}'] = (fx1 // s, fy1 // s, fx2 // s, fy2 // s)
+                    new_btns[f'freq_{int(round(f_val))}'] = (fx1 // s, fy1 // s, fx2 // s, fy2 // s)
 
             else:
                 # ══ PAGE 4: ACOUSTIC RANGE, RETURN LOCK & ROOM CALIBRATION ══
@@ -1315,11 +1384,11 @@ class DynamicIslandHUD:
                 # Active detection bubble matching Reach slider
                 draw.ellipse([sc_cx - reach_r, sc_cy - reach_r, sc_cx + reach_r, sc_cy + reach_r], fill=(56, 189, 248, 36), outline=(56, 189, 248, 200), width=2)
 
-                # Live room/hand echo ring mapped onto scope (0..0.055)
+                # Live room/hand echo ring mapped onto scope (0..0.065)
                 live_e = max(float(self.engine._latest.get('pos_energy', 0.0)), float(self.engine._latest.get('neg_energy', 0.0)))
-                e_gate = max(self.engine._calibrated_floor, 0.045 - r_frac * 0.037)
+                _, _, e_gate, _ = self.engine.get_thresholds(float(self.engine._latest.get('carrier_pwr', 0.25)))
                 # Echo pulse: close strong wave maps near center (inside active bubble), weak chair move maps far out
-                ping_r = int(max(6 * s, min(max_r, max_r - min(1.0, live_e / 0.055) * (max_r - 8 * s))))
+                ping_r = int(max(6 * s, min(max_r, max_r - min(1.0, live_e / 0.065) * (max_r - 8 * s))))
                 hits_zone = (live_e >= e_gate) and self.engine.enabled
                 ping_col = (48, 209, 88) if hits_zone else (255, 159, 10)
                 if self.engine.enabled:
@@ -1382,7 +1451,7 @@ class DynamicIslandHUD:
                 # 1. Environment Presets (Close | Normal | Room)
                 py1_p, py2_p = py1 + 18 * s, py1 + 42 * s
                 pw_p = (rx2 - rx1 - 8 * s) // 3
-                presets = (('close', 'Close', 45), ('normal', 'Normal', 85), ('room', 'Room', 98))
+                presets = (('close', 'Close', 45), ('normal', 'Normal', 76), ('room', 'Room', 96))
                 for pi, (p_key, p_lbl, p_target_r) in enumerate(presets):
                     px_a = rx1 + pi * (pw_p + 4 * s)
                     px_b = px_a + pw_p
@@ -1395,7 +1464,7 @@ class DynamicIslandHUD:
                 sliders = [
                     ('range_slider', 'REACH (DISTANCE)', f"{self.engine.range_pct}%", r_frac, (48, 209, 88)),
                     ('rebound_slider', 'RETURN LOCK', f"{self.engine.rebound_cooldown:.2f}s", max(0.0, min(1.0, (self.engine.rebound_cooldown - 0.5) / 1.7)), (255, 159, 10)),
-                    ('speed_slider', 'MIN SPEED', f"{self.engine.min_speed_hz} Hz", max(0.0, min(1.0, (self.engine.min_speed_hz - 22.0) / 38.0)), (191, 90, 242)),
+                    ('speed_slider', 'MIN SPEED', f"{self.engine.min_speed_hz} Hz", max(0.0, min(1.0, (self.engine.min_speed_hz - 32.0) / 42.0)), (191, 90, 242)),
                 ]
                 for si, (s_key, s_lbl, s_val, s_fr, s_col) in enumerate(sliders):
                     sy_a = py1 + (50 + si * 38) * s
@@ -1552,10 +1621,13 @@ class RadarEngine:
     def __init__(self):
         self.input_device = None
         self.output_device = None
-        self.sensitivity = 70  # Balanced SNR/CFAR sharpness (Page 3)
-        self.range_pct = 85    # Reach / Distance energy gate 15-100% (Page 4)
-        self.min_speed_hz = 30 # Minimum hand velocity cutoff 22-60 Hz (Page 4)
-        self._calibrated_floor = 0.004
+        self.sensitivity = 62  # Calibrated SNR/CFAR sharpness (Page 3)
+        self.range_pct = 76    # Reach / Distance energy gate 15-100% (Page 4)
+        self.min_speed_hz = 50 # Minimum hand velocity cutoff 32-74 Hz (Page 4)
+        self._calibrated_floor = 0.014
+        self._calibrated_cfar = 3.2
+        self._calibrated_mod = 0.085
+        self._calibrated_snap_hi = 0.24
         self.calibrating_until = 0.0
         self._cal_peak = 0.0
         self.base_settings: dict | None = None
@@ -1564,8 +1636,9 @@ class RadarEngine:
         self._auto_tune_active: bool = False
         self._auto_tune_start: float = 0.0
         self._auto_tune_until: float = 0.0
-        self._auto_tune_stage_dur: float = 0.55
-        self._auto_tune_freqs: tuple[float, ...] = (19500.0, 19000.0, 18500.0)
+        self._auto_tune_stage_dur: float = 0.72
+        self._auto_tune_warmup: float = 0.24
+        self._auto_tune_freqs: tuple[float, ...] = (CARRIER_HIGH, CARRIER_MID, CARRIER_LOW)
         self._auto_tune_stats: dict = {}
         self.enabled = False
         self.mode = 'Auto (Context-Aware)'
@@ -1586,26 +1659,29 @@ class RadarEngine:
         self.noise_alpha = 0.03
         self.last_trigger = 0.0
         self.last_dir = ''
-        self.cooldown = 0.35
-        self.rebound_cooldown = 1.20  # Return Lockout: ignores moving hand back to chair/lap
+        self.cooldown = 0.44
+        self.rebound_cooldown = 1.25  # Return Lockout: ignores moving hand back to chair/lap
         self.exclusive_mode = True
         self._load_settings()
         self._update_bins()
         
-        # Adaptive 20th-percentile sliding noise floor (stays anchored on true quiet room floor, never locks up)
+        # Adaptive 40th-percentile sliding noise floor (tracks steady room acoustics without locking low)
         self.pos_noise = 0.006
         self.neg_noise = 0.006
-        self._pos_hist: deque = deque(maxlen=48)
-        self._neg_hist: deque = deque(maxlen=48)
+        self._out_noise = 0.002
+        self._pos_hist: deque = deque(maxlen=72)
+        self._neg_hist: deque = deque(maxlen=72)
+        self._out_hist: deque = deque(maxlen=72)
         
-        # Temporal integration & impulse blanking
-        # 2 frames (~42ms) for crisp flick responsiveness; keystrokes rejected via _impulse_blank_until + 1.35x asymmetry
+        # Temporal integration & impulse/voice blanking
+        # 3 overlapping frames (~64ms) ignores 1-block noise spikes while remaining instant on normal hand waves
         self.pos_consecutive = 0
         self.neg_consecutive = 0
         self._impulse_blank_until = 0.0
+        self._voice_frames = 0
         self._dead_carrier_since = 0.0
         self.last_trigger = time.monotonic() + 1.2  # 1.2s acoustic warmup cooldown
-        self.frames_needed_quick = 2
+        self.frames_needed_quick = 3
 
         # Live GSMTC Media Now-Playing, System Hardware & Air Theremin state
         self.media_now_playing: dict = {'has_session': False, 'playing': False}
@@ -1620,15 +1696,19 @@ class RadarEngine:
         self.last_snap_time = 0.0
         self.snap_cooldown = 0.65
         self._pending_snap_time = 0.0
-        self._typing_events: deque = deque(maxlen=6)
+        self._typing_events: deque = deque(maxlen=8)
         self._typing_suppress_until = 0.0
         self._snap_bg_rms = 0.002
         self.snap_count = 0
         
-        # Alt-Tab state machine
+        # Windows App Switcher carousel state (EnumWindows + SetForegroundWindow, UIPI-proof)
         self.alt_tab_active = False
         self.alt_tab_expire_time = 0.0
-        self.alt_tab_timeout = 1.9  # comfortable time to cycle and release
+        self.alt_tab_timeout = 1.75
+        self._switcher_apps: list[tuple[int, str, str]] = []
+        self._switcher_idx: int = 0
+        self.alt_tab_target_name: str = ''
+        self.alt_tab_target_sub: str = ''
 
         # Asynchronous action dispatch queue & main-thread audio control queue
         self._action_queue: queue.Queue = queue.Queue()
@@ -1651,8 +1731,9 @@ class RadarEngine:
             'neg_snr': 1.0,
             'pos_cfar': 1.0,
             'neg_cfar': 1.0,
-            'threshold_snr': 1.9,
+            'threshold_snr': 2.4,
             'alt_tab_active': False,
+            'alt_tab_target': '',
             'last_action': '',
             'action_time': 0.0,
             'spectrum': [],
@@ -1666,6 +1747,16 @@ class RadarEngine:
             'calibration': 'auto-cfar'
         }
 
+    def get_thresholds(self, carrier_pwr: float = 0.25) -> tuple[float, float, float, float]:
+        """Returns (threshold_snr, min_cfar, min_energy, min_peak_mod) synced between DSP and HUD."""
+        s_norm = max(0.0, min(1.0, (self.sensitivity - 20.0) / 80.0))
+        r_norm = max(0.0, min(1.0, (self.range_pct - 15.0) / 85.0))
+        threshold_snr = max(1.65, 3.05 - s_norm * 1.35)
+        min_cfar = max(self._calibrated_cfar, 4.20 - s_norm * 1.65)
+        min_energy = max(self._calibrated_floor, 0.048 - r_norm * 0.032)
+        min_peak_mod = max(self._calibrated_mod, 0.125 - r_norm * 0.060)
+        return threshold_snr, min_cfar, min_energy, min_peak_mod
+
     def _load_settings(self):
         try:
             if os.path.exists(SETTINGS_FILE):
@@ -1678,24 +1769,33 @@ class RadarEngine:
                 if 'rebound_cooldown' in d:
                     self.rebound_cooldown = max(0.5, min(2.2, float(d['rebound_cooldown'])))
                 if 'min_speed_hz' in d:
-                    self.min_speed_hz = max(22, min(60, int(d['min_speed_hz'])))
-                if d.get('carrier_freq') in (18500.0, 19000.0, 19500.0):
-                    self.carrier_freq = float(d['carrier_freq'])
+                    self.min_speed_hz = max(32, min(74, int(d['min_speed_hz'])))
+                if d.get('carrier_freq') is not None:
+                    self.carrier_freq = _snap_carrier(float(d['carrier_freq']))
                 if d.get('mode') in MODES:
                     self.mode = d['mode']
                 if 'calibrated_floor' in d:
-                    self._calibrated_floor = max(0.004, min(0.045, float(d['calibrated_floor'])))
+                    self._calibrated_floor = max(0.008, min(0.065, float(d['calibrated_floor'])))
+                if 'calibrated_cfar' in d:
+                    self._calibrated_cfar = max(2.2, min(8.0, float(d['calibrated_cfar'])))
+                if 'calibrated_mod' in d:
+                    self._calibrated_mod = max(0.04, min(0.22, float(d['calibrated_mod'])))
+                if 'calibrated_snap_hi' in d:
+                    self._calibrated_snap_hi = max(0.18, min(0.80, float(d['calibrated_snap_hi'])))
                 if isinstance(d.get('env_label'), str) and d['env_label']:
                     self.env_label = d['env_label'][:32]
                 b = d.get('baseline')
                 if isinstance(b, dict) and ('range_pct' in b or 'sensitivity' in b):
                     self.base_settings = {
-                        'sensitivity': max(20, min(100, int(b.get('sensitivity', 70)))),
-                        'range_pct': max(15, min(100, int(b.get('range_pct', 85)))),
-                        'rebound_cooldown': round(max(0.5, min(2.2, float(b.get('rebound_cooldown', 1.20)))), 2),
-                        'min_speed_hz': max(22, min(60, int(b.get('min_speed_hz', 30)))),
-                        'carrier_freq': float(b['carrier_freq']) if b.get('carrier_freq') in (18500.0, 19000.0, 19500.0) else DEFAULT_CARRIER,
-                        'calibrated_floor': round(max(0.004, min(0.045, float(b.get('calibrated_floor', 0.004)))), 5),
+                        'sensitivity': max(20, min(100, int(b.get('sensitivity', 62)))),
+                        'range_pct': max(15, min(100, int(b.get('range_pct', 76)))),
+                        'rebound_cooldown': round(max(0.5, min(2.2, float(b.get('rebound_cooldown', 1.25)))), 2),
+                        'min_speed_hz': max(32, min(74, int(b.get('min_speed_hz', 50)))),
+                        'carrier_freq': _snap_carrier(float(b.get('carrier_freq', DEFAULT_CARRIER))),
+                        'calibrated_floor': round(max(0.008, min(0.065, float(b.get('calibrated_floor', 0.014)))), 5),
+                        'calibrated_cfar': round(max(2.2, min(8.0, float(b.get('calibrated_cfar', 3.2)))), 2),
+                        'calibrated_mod': round(max(0.04, min(0.22, float(b.get('calibrated_mod', 0.085)))), 4),
+                        'calibrated_snap_hi': round(max(0.18, min(0.80, float(b.get('calibrated_snap_hi', 0.24)))), 3),
                         'env_label': str(b.get('env_label', 'Auto-Tuned'))[:32],
                         'carrier_snr_db': round(float(b.get('carrier_snr_db', 0.0)), 1),
                     }
@@ -1713,6 +1813,9 @@ class RadarEngine:
                 'carrier_freq': self.carrier_freq,
                 'mode': self.mode,
                 'calibrated_floor': round(self._calibrated_floor, 5),
+                'calibrated_cfar': round(self._calibrated_cfar, 2),
+                'calibrated_mod': round(self._calibrated_mod, 4),
+                'calibrated_snap_hi': round(self._calibrated_snap_hi, 3),
                 'env_label': self.env_label,
             }
             if self.base_settings is not None:
@@ -1732,7 +1835,7 @@ class RadarEngine:
             abs(float(self.rebound_cooldown) - float(b['rebound_cooldown'])) > 0.02 or
             int(self.min_speed_hz) != int(b['min_speed_hz']) or
             abs(float(self.carrier_freq) - float(b['carrier_freq'])) > 50.0 or
-            abs(float(self._calibrated_floor) - float(b['calibrated_floor'])) > 0.0006
+            abs(float(self._calibrated_floor) - float(b['calibrated_floor'])) > 0.0008
         )
 
     def restore_baseline(self) -> bool:
@@ -1745,6 +1848,9 @@ class RadarEngine:
         self.rebound_cooldown = float(b['rebound_cooldown'])
         self.min_speed_hz = int(b['min_speed_hz'])
         self._calibrated_floor = float(b['calibrated_floor'])
+        self._calibrated_cfar = float(b.get('calibrated_cfar', 3.2))
+        self._calibrated_mod = float(b.get('calibrated_mod', 0.085))
+        self._calibrated_snap_hi = float(b.get('calibrated_snap_hi', 0.24))
         self.env_label = str(b.get('env_label', 'Auto-Tuned'))
         self.calibrating_until = 0.0
         self._auto_tune_active = False
@@ -1766,43 +1872,57 @@ class RadarEngine:
         if name == 'close':
             self.range_pct = 45
             self.rebound_cooldown = 1.45
-            self.min_speed_hz = 40
+            self.min_speed_hz = 58
+            self._calibrated_floor = 0.016
+            self._calibrated_mod = 0.095
+            self._calibrated_cfar = 3.4
         elif name == 'room':
-            self.range_pct = 98
-            self.rebound_cooldown = 0.90
-            self.min_speed_hz = 24
+            self.range_pct = 96
+            self.rebound_cooldown = 0.95
+            self.min_speed_hz = 42
+            self._calibrated_floor = 0.010
+            self._calibrated_mod = 0.065
+            self._calibrated_cfar = 2.8
         else:  # 'normal'
-            self.range_pct = 85
-            self.rebound_cooldown = 1.20
-            self.min_speed_hz = 30
-        self._calibrated_floor = 0.004
+            self.range_pct = 76
+            self.rebound_cooldown = 1.25
+            self.min_speed_hz = 50
+            self._calibrated_floor = 0.014
+            self._calibrated_mod = 0.085
+            self._calibrated_cfar = 3.2
         with self._lock:
             self._update_bins()
 
     def _set_probe_carrier(self, freq: float):
-        if freq in (18500.0, 19000.0, 19500.0, 20000.0):
-            self.carrier_freq = float(freq)
-            self._update_bins()
-            self._pos_hist.clear()
-            self._neg_hist.clear()
-            self._latest['carrier_freq'] = self.carrier_freq
-            self._latest['spectrum_center'] = self.carrier_freq
+        snapped = _snap_carrier(freq)
+        self.carrier_freq = snapped
+        self._update_bins()
+        self._pos_hist.clear()
+        self._neg_hist.clear()
+        self._out_hist.clear()
+        self._latest['carrier_freq'] = self.carrier_freq
+        self._latest['spectrum_center'] = self.carrier_freq
 
-    def _begin_auto_tune(self, now: float | None = None, stage_duration: float = 0.55):
+    def _begin_auto_tune(self, now: float | None = None, stage_duration: float = 0.72):
         t0 = time.monotonic() if now is None else now
-        self._auto_tune_stats = {f: {'snr': [], 'noise': [], 'peaks': []} for f in self._auto_tune_freqs}
-        self._auto_tune_stage_dur = max(0.15, float(stage_duration))
-        self._auto_tune_start = t0
-        self._auto_tune_until = t0 + len(self._auto_tune_freqs) * self._auto_tune_stage_dur
+        self._auto_tune_stats = {
+            f: {'snr': [], 'pwr': [], 'noise': [], 'peaks': [], 'pmods': [], 'cfars': [], 'snaps': []}
+            for f in self._auto_tune_freqs
+        }
+        self._auto_tune_stage_dur = max(0.18, float(stage_duration))
+        self._auto_tune_start = t0 + self._auto_tune_warmup
+        self._auto_tune_until = self._auto_tune_start + len(self._auto_tune_freqs) * self._auto_tune_stage_dur
         self._auto_tune_active = True
         self.calibrating_until = self._auto_tune_until
         self._cal_peak = 0.0
+        # Sweep in clean default speed band so empirical floor reflects real operational band
+        self.min_speed_hz = 50
         self._set_probe_carrier(self._auto_tune_freqs[0])
         self._latest['calibrating'] = True
-        self._latest['last_action'] = '⚙ Scanning environment acoustics...'
+        self._latest['last_action'] = '⚙ Scanning room acoustics...'
         self._latest['action_time'] = t0
 
-    def start_auto_tune(self, stage_duration: float = 0.55):
+    def start_auto_tune(self, stage_duration: float = 0.72):
         if not self.enabled:
             self.start()
         self._begin_auto_tune(stage_duration=stage_duration)
@@ -1814,62 +1934,89 @@ class RadarEngine:
         for f in self._auto_tune_freqs:
             st = self._auto_tune_stats.get(f, {})
             snrs = st.get('snr') or []
+            pwrs = st.get('pwr') or []
             noises = st.get('noise') or []
             pks = st.get('peaks') or []
-            med_snr = float(np.median(snrs)) if snrs else 0.0
-            med_noise = float(np.median(noises)) if noises else 0.004
-            peak_e = float(np.percentile(pks, 85)) if pks else 0.004
-            metrics[f] = {'med_snr': med_snr, 'med_noise': med_noise, 'peak_e': peak_e}
+            pmods = st.get('pmods') or []
+            cfars = st.get('cfars') or []
+            snaps = st.get('snaps') or []
+            metrics[f] = {
+                'med_snr': float(np.median(snrs)) if snrs else 0.0,
+                'med_pwr': float(np.median(pwrs)) if pwrs else 0.20,
+                'med_noise': float(np.median(noises)) if noises else 0.005,
+                'p90_e': float(np.percentile(pks, 90)) if pks else 0.009,
+                'p95_e': float(np.percentile(pks, 95)) if pks else 0.011,
+                'p85_pmod': float(np.percentile(pmods, 85)) if pmods else 0.045,
+                'p90_cfar': float(np.percentile(cfars, 90)) if cfars else 2.5,
+                'med_snap': float(np.median(snaps)) if snaps else 0.09,
+            }
 
-        # Pick strongest carrier while preferring higher inaudible frequency when clean
-        viable = [f for f in self._auto_tune_freqs if metrics[f]['med_snr'] >= 14.0]
+        # Pick cleanest inaudible carrier (prefers 19.5k when SNR >= 18 dB and idle leakage is low)
+        viable = [f for f in self._auto_tune_freqs if metrics[f]['med_snr'] >= 15.0]
         if viable:
-            max_snr = max(metrics[f]['med_snr'] for f in viable)
-            stealth_gate = max(18.0, max_snr - 4.0)
-            preferred = [f for f in sorted(viable, reverse=True) if metrics[f]['med_snr'] >= stealth_gate]
-            best_freq = preferred[0] if preferred else max(viable, key=lambda f: metrics[f]['med_snr'])
+            # Score balances high SNR, low idle leakage, and ultrasonic inaudibility
+            def _carrier_score(cf: float) -> float:
+                m = metrics[cf]
+                stealth_bonus = 2.5 if cf >= 19400.0 else (1.0 if cf >= 19000.0 else 0.0)
+                return min(48.0, m['med_snr']) * 0.35 + stealth_bonus - m['p95_e'] * 220.0
+            best_freq = max(viable, key=_carrier_score)
         else:
             best_freq = max(self._auto_tune_freqs, key=lambda f: metrics[f]['med_snr'])
             if metrics[best_freq]['med_snr'] <= 1.0:
-                best_freq = 19000.0
+                best_freq = CARRIER_MID
 
         win = metrics[best_freq]
         snr = win['med_snr']
         noise = win['med_noise']
-        peak = win['peak_e']
-        target_floor = max(0.005, min(0.026, peak * 1.35))
+        p90_e = win['p90_e']
+        p95_e = win['p95_e']
+        p85_pmod = win['p85_pmod']
+        p90_cfar = win['p90_cfar']
+        med_snap = win['med_snap']
 
-        if snr >= 34.0 or noise >= 0.011:
+        # Empirical room safety margins above quiet room baseline without over-tightening real waves
+        target_floor = round(max(0.014, min(0.038, max(p95_e * 1.45, p90_e * 1.65))), 5)
+        target_mod = round(max(0.065, min(0.110, p85_pmod * 1.30)), 4)
+        target_cfar = round(max(2.6, min(4.2, p90_cfar * 1.15)), 2)
+        target_snap = round(max(0.20, min(0.32, med_snap * 1.65)), 3)
+
+        if snr >= 36.0 or noise >= 0.011:
             env_label = 'Close / Laptop'
-            base_range, base_rebound, base_speed, base_sens = 64, 1.35, 34, 68
-        elif snr >= 23.0:
+            base_range, base_rebound, base_speed, base_sens = 74, 1.25, 50, 65
+        elif snr >= 24.0:
             env_label = 'Desk / Balanced'
-            base_range, base_rebound, base_speed, base_sens = 82, 1.20, 30, 70
+            base_range, base_rebound, base_speed, base_sens = 80, 1.20, 48, 66
         else:
             env_label = 'Room / Extended'
-            base_range, base_rebound, base_speed, base_sens = 92, 1.00, 26, 78
+            base_range, base_rebound, base_speed, base_sens = 90, 1.05, 44, 72
 
-        floor_range = int(round(15 + max(0.0, min(1.0, (0.045 - target_floor) / 0.037)) * 85))
-        if peak > 0.012:
-            final_range = min(base_range, floor_range)
-        else:
-            final_range = int(round(0.65 * base_range + 0.35 * floor_range))
-        final_range = max(30, min(98, final_range))
-
-        if peak > 0.015:
-            final_speed = min(46, base_speed + 6)
-            final_rebound = min(1.65, round(base_rebound + 0.15, 2))
-        else:
-            final_speed = base_speed
-            final_rebound = base_rebound
+        # Align range slider cleanly with empirical floor so HUD scope matches reality
+        floor_range = int(round(15 + max(0.0, min(1.0, (0.048 - target_floor) / 0.032)) * 85))
+        final_range = max(50, min(95, int(round(0.55 * base_range + 0.45 * floor_range))))
 
         self.sensitivity = int(max(20, min(100, base_sens)))
         self.range_pct = int(max(15, min(100, final_range)))
-        self.rebound_cooldown = float(round(max(0.50, min(2.20, final_rebound)), 2))
-        self.min_speed_hz = int(max(22, min(60, final_speed)))
-        self._calibrated_floor = float(round(target_floor, 5))
+        self.rebound_cooldown = float(round(max(0.50, min(2.20, base_rebound)), 2))
+        self.min_speed_hz = int(max(32, min(74, base_speed)))
+        self._calibrated_floor = target_floor
+        self._calibrated_cfar = target_cfar
+        self._calibrated_mod = target_mod
+        self._calibrated_snap_hi = target_snap
         self.env_label = env_label
         self._set_probe_carrier(best_freq)
+
+        # Pre-seed history buffers with real measured idle noise so post-scan trigger is steady immediately
+        seed_e = max(0.004, noise)
+        seed_out = max(0.0012, seed_e / max(1.5, p90_cfar))
+        for _ in range(28):
+            self._pos_hist.append(seed_e)
+            self._neg_hist.append(seed_e)
+            self._out_hist.append(seed_out)
+        self.pos_noise = max(0.004, seed_e, win['med_pwr'] * 0.012)
+        self.neg_noise = self.pos_noise
+        self._out_noise = seed_out
+        self.pos_consecutive = 0
+        self.neg_consecutive = 0
 
         self.base_settings = {
             'sensitivity': self.sensitivity,
@@ -1878,11 +2025,15 @@ class RadarEngine:
             'min_speed_hz': self.min_speed_hz,
             'carrier_freq': self.carrier_freq,
             'calibrated_floor': self._calibrated_floor,
+            'calibrated_cfar': self._calibrated_cfar,
+            'calibrated_mod': self._calibrated_mod,
+            'calibrated_snap_hi': self._calibrated_snap_hi,
             'env_label': self.env_label,
             'carrier_snr_db': round(snr, 1),
         }
         self.has_baseline = True
         self.last_trigger = now + 0.35
+        self.last_snap_time = now + 0.35
         self.save_settings()
         self._latest['last_action'] = f"✔ Auto-Tuned ({env_label} • {best_freq / 1000.0:.1f}k)"
         self._latest['action_time'] = now
@@ -1898,17 +2049,16 @@ class RadarEngine:
     def _update_bins(self):
         f = self._freqs
         self._carrier_bin = np.argmin(np.abs(f - self.carrier_freq))
-        lo_df = max(22, min(60, int(getattr(self, 'min_speed_hz', 30))))
-        # Approaching & Receding Doppler bands dynamically controlled by MIN SPEED slider
-        self._pos_bins = (f >= self.carrier_freq + lo_df) & (f <= self.carrier_freq + 140)
-        self._neg_bins = (f <= self.carrier_freq - lo_df) & (f >= self.carrier_freq - 140)
+        lo_df = max(32, min(74, int(getattr(self, 'min_speed_hz', 50))))
+        # Approaching & Receding Doppler bands cleanly outside carrier main lobe
+        self._pos_bins = (f >= self.carrier_freq + lo_df) & (f <= self.carrier_freq + 185)
+        self._neg_bins = (f <= self.carrier_freq - lo_df) & (f >= self.carrier_freq - 185)
         # CFAR out-of-band reference noise
-        self._out_bins = ((f >= self.carrier_freq + 220) & (f <= self.carrier_freq + 600)) | \
-                         ((f <= self.carrier_freq - 220) & (f >= self.carrier_freq - 600))
+        self._out_bins = ((f >= self.carrier_freq + 240) & (f <= self.carrier_freq + 640)) | \
+                         ((f <= self.carrier_freq - 240) & (f >= self.carrier_freq - 640))
         # Display window (+- 220 Hz)
         self._disp_bins = (f >= self.carrier_freq - 220) & (f <= self.carrier_freq + 220)
         # Snap detection spectral bands + exact carrier notch coefficient
-        # Expanded _snap_lo_bins (120-1350 Hz) captures keyboard chassis clack & speech
         self._snap_hi_bins = (f >= 1800) & (f <= 5600)
         self._snap_lo_bins = (f >= 120) & (f <= 1350)
         self._snap_notch_c = -2.0 * math.cos(2.0 * math.pi * self.carrier_freq / RATE)
@@ -2000,11 +2150,16 @@ class RadarEngine:
         self.neg_consecutive = 0
         self._pos_hist.clear()
         self._neg_hist.clear()
+        self._out_hist.clear()
         self._impulse_blank_until = 0.0
+        self._voice_frames = 0
         self._pending_snap_time = 0.0
         self._typing_events.clear()
         self._typing_suppress_until = 0.0
         self._theremin_env = 0.0
+        self.alt_tab_active = False
+        self.alt_tab_target_name = ''
+        self.alt_tab_target_sub = ''
         self.last_dir = ''
         self.last_trigger = time.monotonic() + 1.2  # 1.2s acoustic warmup cooldown
         self.last_snap_time = time.monotonic() + 1.2
@@ -2033,7 +2188,7 @@ class RadarEngine:
             self._latest['snap_state'] = 'armed'
             self._latest['error'] = ''
             if not self.has_baseline:
-                self._begin_auto_tune(now=time.monotonic(), stage_duration=0.55)
+                self._begin_auto_tune(now=time.monotonic(), stage_duration=0.72)
         except Exception:
             try:
                 self._stream = sd.Stream(
@@ -2051,7 +2206,7 @@ class RadarEngine:
                 self._latest['snap_state'] = 'armed'
                 self._latest['error'] = ''
                 if not self.has_baseline:
-                    self._begin_auto_tune(now=time.monotonic(), stage_duration=0.55)
+                    self._begin_auto_tune(now=time.monotonic(), stage_duration=0.72)
             except Exception as e2:
                 self._latest['error'] = f'Audio failed to start: {e2}'
                 self._stream = None
@@ -2085,14 +2240,15 @@ class RadarEngine:
         )
 
     def set_carrier(self, freq: float):
-        if freq in (18500.0, 19000.0, 19500.0, 20000.0):
-            with self._lock:
-                self.carrier_freq = float(freq)
-                self._update_bins()
-                self._pos_hist.clear()
-                self._neg_hist.clear()
-                self._latest['carrier_freq'] = self.carrier_freq
-                self._latest['spectrum_center'] = self.carrier_freq
+        snapped = _snap_carrier(freq)
+        with self._lock:
+            self.carrier_freq = snapped
+            self._update_bins()
+            self._pos_hist.clear()
+            self._neg_hist.clear()
+            self._out_hist.clear()
+            self._latest['carrier_freq'] = self.carrier_freq
+            self._latest['spectrum_center'] = self.carrier_freq
 
     def _attach_input_desktop(self):
         if sys.platform != 'win32':
@@ -2136,7 +2292,7 @@ class RadarEngine:
                 elif action_type == 'play_pause':
                     self._do_play_pause()
                 elif action_type == 'open_alt_tab':
-                    self._do_open_alt_tab()
+                    self._do_open_alt_tab(args.get('forward', True))
                 elif action_type == 'step_alt_tab':
                     self._do_step_alt_tab(args.get('forward', True))
                 elif action_type == 'release_alt':
@@ -2319,115 +2475,245 @@ class RadarEngine:
         if not self._is_browser_focused():
             return
 
-        U = ctypes.windll.user32
-        sc_ctrl = U.MapVirtualKeyW(VK_CONTROL, 0)
-        sc_tab = U.MapVirtualKeyW(VK_TAB, 0)
-        sc_shift = U.MapVirtualKeyW(VK_SHIFT, 0)
-
-        U.keybd_event(VK_CONTROL, sc_ctrl, 0, 0)
-        time.sleep(0.015)
+        _send_vk(VK_CONTROL, False)
+        time.sleep(0.012)
         if not forward:
-            U.keybd_event(VK_SHIFT, sc_shift, 0, 0)
-            time.sleep(0.015)
+            _send_vk(VK_SHIFT, False)
+            time.sleep(0.012)
 
-        U.keybd_event(VK_TAB, sc_tab, 0, 0)
-        time.sleep(0.025)
-        U.keybd_event(VK_TAB, sc_tab, KEYEVENTF_KEYUP, 0)
-        time.sleep(0.015)
+        _send_vk(VK_TAB, False)
+        time.sleep(0.022)
+        _send_vk(VK_TAB, True)
+        time.sleep(0.012)
 
         if not forward:
-            U.keybd_event(VK_SHIFT, sc_shift, KEYEVENTF_KEYUP, 0)
+            _send_vk(VK_SHIFT, True)
             time.sleep(0.01)
-        U.keybd_event(VK_CONTROL, sc_ctrl, KEYEVENTF_KEYUP, 0)
+        _send_vk(VK_CONTROL, True)
 
-    def _do_open_alt_tab(self):
+    def _enumerate_app_windows(self) -> list[tuple[int, str, str]]:
+        """Enumerates real visible, non-cloaked Alt+Tab windows in exact Win32 Z-order."""
+        if sys.platform != 'win32':
+            return []
+        U = ctypes.windll.user32
+        K = ctypes.windll.kernel32
+        dwm = ctypes.windll.dwmapi
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        U.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+        U.EnumWindows.restype = wintypes.BOOL
+        GWL_EXSTYLE = -20
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_APPWINDOW = 0x00040000
+        DWMWA_CLOAKED = 14
+        GW_OWNER = 4
+
+        apps: list[tuple[int, str, str]] = []
+        skip_titles = ('Program Manager', 'Windows Input Experience', 'Windows Default Lock Screen')
+
+        def _cb(hwnd, _):
+            try:
+                if not U.IsWindowVisible(hwnd):
+                    return True
+                ln = U.GetWindowTextLengthW(hwnd)
+                if ln <= 0:
+                    return True
+                ex = U.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                if (ex & WS_EX_TOOLWINDOW) and not (ex & WS_EX_APPWINDOW):
+                    return True
+                if U.GetWindow(hwnd, GW_OWNER) and not (ex & WS_EX_APPWINDOW):
+                    return True
+                cloaked = wintypes.DWORD(0)
+                if dwm.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0 and cloaked.value != 0:
+                    return True
+                buf = ctypes.create_unicode_buffer(ln + 1)
+                U.GetWindowTextW(hwnd, buf, ln + 1)
+                title = buf.value.strip()
+                if not title or title in skip_titles or title.startswith('AppleRadarIsland'):
+                    return True
+                pid = wintypes.DWORD()
+                U.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                exe_lbl = ''
+                if pid.value:
+                    hp = K.OpenProcess(0x1000, False, pid.value)
+                    if hp:
+                        eb = ctypes.create_unicode_buffer(1024)
+                        sz = wintypes.DWORD(1024)
+                        if K.QueryFullProcessImageNameW(hp, 0, eb, ctypes.byref(sz)):
+                            raw_exe = eb.value.split('\\')[-1].lower().replace('.exe', '')
+                            exe_lbl = {'zen': 'Zen Browser', 'chrome': 'Chrome', 'msedge': 'Edge', 'firefox': 'Firefox',
+                                       'windowsterminal': 'Terminal', 'code': 'VS Code', 'explorer': 'Explorer',
+                                       'applicationframehost': title.split(' ')[0]}.get(raw_exe, raw_exe.title())
+                        K.CloseHandle(hp)
+                apps.append((int(hwnd), exe_lbl or title[:18], title))
+            except Exception:
+                pass
+            return True
+
+        U.EnumWindows(WNDENUMPROC(_cb), 0)
+        return apps
+
+    def _activate_window(self, hwnd: int) -> bool:
+        """Reliably switches foreground focus to hwnd on Windows 11 (bypasses Alt+Tab UIPI limits cleanly)."""
+        if sys.platform != 'win32' or not hwnd:
+            return False
+        U = ctypes.windll.user32
+        K = ctypes.windll.kernel32
+        try:
+            if not U.IsWindow(hwnd):
+                return False
+            if U.IsIconic(hwnd):
+                U.ShowWindow(hwnd, 9)  # SW_RESTORE
+            U.AllowSetForegroundWindow(-1)  # ASFW_ANY
+            fg = U.GetForegroundWindow()
+            fg_tid = U.GetWindowThreadProcessId(fg, None) if fg else 0
+            cur_tid = K.GetCurrentThreadId()
+            attached = False
+            if fg_tid and fg_tid != cur_tid:
+                attached = bool(U.AttachThreadInput(cur_tid, fg_tid, True))
+            try:
+                U.BringWindowToTop(hwnd)
+                ok = bool(U.SetForegroundWindow(hwnd))
+                if not ok:
+                    _send_vk(VK_MENU, True)
+                    ok = bool(U.SetForegroundWindow(hwnd))
+                return ok
+            finally:
+                if attached:
+                    U.AttachThreadInput(cur_tid, fg_tid, False)
+        except Exception:
+            return False
+
+    def _sync_switcher_label(self):
+        if not self._switcher_apps:
+            self.alt_tab_target_name = 'App Switcher'
+            self.alt_tab_target_sub = 'No other windows open'
+            return
+        idx = self._switcher_idx % len(self._switcher_apps)
+        _, exe_lbl, title = self._switcher_apps[idx]
+        self.alt_tab_target_name = f"Switch → {exe_lbl}"
+        self.alt_tab_target_sub = f"[{idx + 1}/{len(self._switcher_apps)}] {title[:26]}"
+        self._latest['alt_tab_target'] = self.alt_tab_target_name
+
+    def _do_open_alt_tab(self, forward: bool = True):
         if sys.platform != 'win32':
             return
-        U = ctypes.windll.user32
-        sc_menu = U.MapVirtualKeyW(VK_MENU, 0)
-        sc_tab = U.MapVirtualKeyW(VK_TAB, 0)
-        U.keybd_event(VK_MENU, sc_menu, 0, 0)
-        time.sleep(0.02)
-        U.keybd_event(VK_TAB, sc_tab, 0, 0)
-        time.sleep(0.025)
-        U.keybd_event(VK_TAB, sc_tab, KEYEVENTF_KEYUP, 0)
+        apps = self._enumerate_app_windows()
+        self._switcher_apps = apps
+        if len(apps) >= 2:
+            self._switcher_idx = 1 if forward else (len(apps) - 1)
+        elif len(apps) == 1:
+            self._switcher_idx = 0
+        else:
+            self.alt_tab_active = False
+            self._latest['alt_tab_active'] = False
+            self.alt_tab_target_name = ''
+            self.alt_tab_target_sub = ''
+            return
+        self._sync_switcher_label()
 
     def _do_step_alt_tab(self, forward=True):
         if sys.platform != 'win32':
             return
-        U = ctypes.windll.user32
-        sc_tab = U.MapVirtualKeyW(VK_TAB, 0)
-        sc_shift = U.MapVirtualKeyW(VK_SHIFT, 0)
-        if forward:
-            U.keybd_event(VK_TAB, sc_tab, 0, 0)
-            time.sleep(0.02)
-            U.keybd_event(VK_TAB, sc_tab, KEYEVENTF_KEYUP, 0)
-        else:
-            U.keybd_event(VK_SHIFT, sc_shift, 0, 0)
-            time.sleep(0.015)
-            U.keybd_event(VK_TAB, sc_tab, 0, 0)
-            time.sleep(0.02)
-            U.keybd_event(VK_TAB, sc_tab, KEYEVENTF_KEYUP, 0)
-            time.sleep(0.015)
-            U.keybd_event(VK_SHIFT, sc_shift, KEYEVENTF_KEYUP, 0)
+        if not self._switcher_apps:
+            self._do_open_alt_tab(forward=forward)
+            return
+        step = 1 if forward else -1
+        self._switcher_idx = (self._switcher_idx + step) % len(self._switcher_apps)
+        self._sync_switcher_label()
 
     def _do_release_alt(self):
         if sys.platform != 'win32':
             return
-        U = ctypes.windll.user32
-        sc_menu = U.MapVirtualKeyW(VK_MENU, 0)
-        U.keybd_event(VK_MENU, sc_menu, KEYEVENTF_KEYUP, 0)
+        apps = self._switcher_apps
+        idx = self._switcher_idx
+        self._switcher_apps = []
+        self._switcher_idx = 0
+        self.alt_tab_target_name = ''
+        self.alt_tab_target_sub = ''
+        self._latest['alt_tab_target'] = ''
+        if apps:
+            hwnd, exe_lbl, _ = apps[idx % len(apps)]
+            if self._activate_window(hwnd):
+                self._latest['last_action'] = f'✔ Switched to {exe_lbl}'
+                self._latest['action_time'] = time.monotonic()
+                if self.hud:
+                    self.hud.show_action(exe_lbl, '#30d158', 1.25, subtitle='Window Activated')
 
     def _do_scroll(self, direction='down'):
         if sys.platform != 'win32':
             return
         U = ctypes.windll.user32
-        delta = -280 if direction == 'down' else 280
-        U.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta, 0)
+        step_delta = -300 if direction == 'down' else 300
+        fg = U.GetForegroundWindow()
+        pt = wintypes.POINT()
+        rc = wintypes.RECT()
+        moved = False
+        old_x, old_y = 0, 0
+        try:
+            if fg and U.GetWindowRect(fg, ctypes.byref(rc)) and U.GetCursorPos(ctypes.byref(pt)):
+                old_x, old_y = pt.x, pt.y
+                # If cursor is sitting over Dynamic Island / Chrome tab strip / outside window body, hop into content center briefly
+                under = U.WindowFromPoint(pt)
+                under_root = U.GetAncestor(under, 2) if under else 0  # GA_ROOT = 2
+                in_content = (
+                    (under_root == fg) and
+                    (rc.left + 80 <= pt.x <= rc.right - 30) and
+                    (rc.top + 145 <= pt.y <= rc.bottom - 30)
+                )
+                if not in_content and (rc.right - rc.left) > 200 and (rc.bottom - rc.top) > 220:
+                    cx = (rc.left + rc.right) // 2
+                    cy = min(rc.bottom - 50, max(rc.top + 180, (rc.top + rc.bottom) // 2))
+                    U.SetCursorPos(cx, cy)
+                    moved = True
+                    time.sleep(0.008)
+            _send_mouse_wheel(step_delta)
+            time.sleep(0.012)
+            _send_mouse_wheel(step_delta)
+        except Exception:
+            vk = VK_NEXT if direction == 'down' else VK_PRIOR
+            _send_vk(vk, False)
+            time.sleep(0.02)
+            _send_vk(vk, True)
+        finally:
+            if moved:
+                time.sleep(0.008)
+                U.SetCursorPos(old_x, old_y)
 
     def _do_key(self, key, ctrl=False, shift=False, alt=False):
         if sys.platform != 'win32' or not key:
             return
-        U = ctypes.windll.user32
-        sc_key = U.MapVirtualKeyW(key, 0)
-        sc_ctrl = U.MapVirtualKeyW(VK_CONTROL, 0)
-        sc_shift = U.MapVirtualKeyW(VK_SHIFT, 0)
-        sc_alt = U.MapVirtualKeyW(VK_MENU, 0)
-
         if ctrl:
-            U.keybd_event(VK_CONTROL, sc_ctrl, 0, 0)
-            time.sleep(0.015)
+            _send_vk(VK_CONTROL, False)
+            time.sleep(0.012)
         if shift:
-            U.keybd_event(VK_SHIFT, sc_shift, 0, 0)
-            time.sleep(0.015)
+            _send_vk(VK_SHIFT, False)
+            time.sleep(0.012)
         if alt:
-            U.keybd_event(VK_MENU, sc_alt, 0, 0)
-            time.sleep(0.015)
+            _send_vk(VK_MENU, False)
+            time.sleep(0.012)
 
-        U.keybd_event(key, sc_key, 0, 0)
-        time.sleep(0.025)
-        U.keybd_event(key, sc_key, KEYEVENTF_KEYUP, 0)
-        time.sleep(0.015)
+        _send_vk(key, False)
+        time.sleep(0.022)
+        _send_vk(key, True)
+        time.sleep(0.012)
 
         if alt:
-            U.keybd_event(VK_MENU, sc_alt, KEYEVENTF_KEYUP, 0)
+            _send_vk(VK_MENU, True)
         if shift:
-            U.keybd_event(VK_SHIFT, sc_shift, KEYEVENTF_KEYUP, 0)
+            _send_vk(VK_SHIFT, True)
         if ctrl:
-            U.keybd_event(VK_CONTROL, sc_ctrl, KEYEVENTF_KEYUP, 0)
+            _send_vk(VK_CONTROL, True)
 
     def _callback(self, indata, outdata, frames, timing, status):
         now = time.monotonic()
 
-        # Check Alt-Tab auto-commit timeout (auto-release when hand lowers or idles)
+        # Check App Switcher auto-commit timeout (activates target window cleanly on pause)
         if self.alt_tab_active and (now > self.alt_tab_expire_time):
             self.alt_tab_active = False
             self._latest['alt_tab_active'] = False
             self._action_queue.put_nowait(('release_alt', {}))
-            self._latest['last_action'] = '✔ Selected App Window (Alt Released)'
+            self._latest['last_action'] = '✔ Selected App Window'
             self._latest['action_time'] = now
-            if self.hud:
-                self.hud.show_action('Switched App', '#30d158', 1.1)
 
         # 1. Continuous carrier generation (+ Air Theremin synth well below 2.5 kHz)
         if self.enabled:
@@ -2466,9 +2752,20 @@ class RadarEngine:
         local_carrier_band = spec[max(0, self._carrier_bin - 2): self._carrier_bin + 3]
         carrier_pwr = float(np.max(local_carrier_band)) if len(local_carrier_band) else 0.0
 
-        # Sideband Doppler energy
-        pos_energy = float(np.mean(spec[self._pos_bins])) if np.any(self._pos_bins) else 0.0
-        neg_energy = float(np.mean(spec[self._neg_bins])) if np.any(self._neg_bins) else 0.0
+        # Sideband Doppler energy (coherent top-2 weighted so clean hand-wave peaks aren't diluted across empty bins)
+        pos_slice = spec[self._pos_bins] if np.any(self._pos_bins) else np.array([0.0])
+        neg_slice = spec[self._neg_bins] if np.any(self._neg_bins) else np.array([0.0])
+        pos_mean = float(np.mean(pos_slice))
+        neg_mean = float(np.mean(neg_slice))
+        pos_peak = float(np.max(pos_slice))
+        neg_peak = float(np.max(neg_slice))
+        pos_top2 = float(np.mean(np.sort(pos_slice)[-2:])) if len(pos_slice) >= 2 else pos_peak
+        neg_top2 = float(np.mean(np.sort(neg_slice)[-2:])) if len(neg_slice) >= 2 else neg_peak
+        pos_energy = 0.55 * pos_top2 + 0.45 * pos_mean
+        neg_energy = 0.55 * neg_top2 + 0.45 * neg_mean
+        c_denom = max(carrier_pwr, 0.06)
+        pos_peak_mod = pos_peak / c_denom
+        neg_peak_mod = neg_peak / c_denom
 
         # Out-of-band CFAR reference noise (median is immune to single-bin sidelobes, mean catches broadband hiss)
         out_slice = spec[self._out_bins] if np.any(self._out_bins) else np.array([1e-6])
@@ -2488,28 +2785,31 @@ class RadarEngine:
                 self._dead_carrier_since = now
             elif (now - self._dead_carrier_since) > 1.2:
                 self._dead_carrier_since = 0.0
-                self.set_carrier(19000.0)
-                self._latest['last_action'] = '⚡ 20 kHz rolled off by mic — auto-switched to 19.0 kHz'
+                self.set_carrier(CARRIER_MID)
+                self._latest['last_action'] = f'⚡ 20 kHz rolled off by mic — auto-switched to {CARRIER_MID / 1000.0:.1f} kHz'
                 self._latest['action_time'] = now
                 if self.hud:
                     self.hud.show_action('Switched 19.0 kHz', '#0a84ff', 1.6, subtitle='20 kHz Mic Cutoff')
         else:
             self._dead_carrier_since = 0.0
 
-        # Sliding 20th-percentile quiet baseline (never locks low, never over-inflates on casual waves)
+        # Adaptive 40th-percentile sliding noise floor + carrier skirt floor (prevents locking low in micro-troughs)
         if now >= self._impulse_blank_until:
             self._pos_hist.append(pos_energy)
             self._neg_hist.append(neg_energy)
-        p_hist_floor = float(np.percentile(self._pos_hist, 20)) if len(self._pos_hist) >= 10 else min(self.pos_noise, pos_energy)
-        n_hist_floor = float(np.percentile(self._neg_hist, 20)) if len(self._neg_hist) >= 10 else min(self.neg_noise, neg_energy)
-        carrier_skirt_floor = carrier_pwr * 0.0035
+            self._out_hist.append(out_mean)
+        p_hist_floor = float(np.percentile(self._pos_hist, 40)) if len(self._pos_hist) >= 12 else min(self.pos_noise, pos_energy)
+        n_hist_floor = float(np.percentile(self._neg_hist, 40)) if len(self._neg_hist) >= 12 else min(self.neg_noise, neg_energy)
+        out_floor = float(np.percentile(self._out_hist, 40)) if len(self._out_hist) >= 12 else out_mean
+        self._out_noise = max(0.0012, out_floor)
+        carrier_skirt_floor = carrier_pwr * 0.012
         self.pos_noise = max(0.004, p_hist_floor, carrier_skirt_floor)
         self.neg_noise = max(0.004, n_hist_floor, carrier_skirt_floor)
 
         pos_snr = pos_energy / (self.pos_noise + 1e-8)
         neg_snr = neg_energy / (self.neg_noise + 1e-8)
 
-        # Compute carrier-notched audible transient telemetry early so keystrokes blank Doppler impulses too
+        # Compute carrier-notched audible & speech telemetry early so keystrokes & speech guard Doppler cleanly
         aud_peak = 0.0
         sub_ratio = 1.0
         med_sub = 0.0
@@ -2518,6 +2818,8 @@ class RadarEngine:
         lp_excess = 0.0
         crest = 1.0
         snap_hi = 0.0
+        snap_lo = 0.0
+        snap_lo_mean = 0.0
         if len(raw_in) >= 260:
             c_notch = self._snap_notch_c
             aud = (raw_in[:-2] + c_notch * raw_in[1:-1] + raw_in[2:]) / max(0.25, 2.0 + c_notch)
@@ -2540,16 +2842,19 @@ class RadarEngine:
                 lp_rms = np.sqrt(np.mean(lp_blocks * lp_blocks, axis=1))
                 lp_excess = max(0.0, float(np.max(lp_rms) - np.median(lp_rms)))
 
-            aud_rms = float(np.sqrt(np.mean(aud_hp * aud_hp)))
             aud_peak = float(np.max(np.abs(aud_hp)))
             # Measure peak sharpness relative to steady-state sub-block median (works even while music plays!)
             crest = aud_peak / (med_sub + 1e-6)
             snap_hi = float(np.max(spec[self._snap_hi_bins])) if np.any(self._snap_hi_bins) else 0.0
+            if np.any(self._snap_lo_bins):
+                lo_sl = spec[self._snap_lo_bins]
+                snap_lo = float(np.max(lo_sl))
+                snap_lo_mean = float(np.mean(lo_sl))
 
             # Blank Doppler ONLY on genuine mechanical keyboard/chassis clicks (low-band lp_excess thud),
             # never on quiet air waves near the mic
             if aud_peak >= 0.015 and sub_ratio >= 2.3 and lp_excess >= 0.003 and (lp_excess * 1.25 >= hp_excess):
-                self._impulse_blank_until = max(self._impulse_blank_until, now + 0.12)
+                self._impulse_blank_until = max(self._impulse_blank_until, now + 0.14)
                 self.pos_consecutive = 0
                 self.neg_consecutive = 0
 
@@ -2557,19 +2862,24 @@ class RadarEngine:
         is_calibrating = (self._auto_tune_active or (self.calibrating_until > 0.0))
         if self._auto_tune_active:
             if now < self._auto_tune_until:
-                elapsed = max(0.0, now - self._auto_tune_start)
-                st_idx = min(len(self._auto_tune_freqs) - 1, int(elapsed / self._auto_tune_stage_dur))
-                target_f = self._auto_tune_freqs[st_idx]
-                if abs(self.carrier_freq - target_f) > 50.0:
-                    self._set_probe_carrier(target_f)
-                st_elapsed = elapsed - st_idx * self._auto_tune_stage_dur
-                settle_s = max(0.06, min(0.14, self._auto_tune_stage_dur * 0.30))
-                if st_elapsed >= settle_s:
-                    st = self._auto_tune_stats.get(target_f)
-                    if st is not None:
-                        st['snr'].append(carrier_snr_db)
-                        st['noise'].append((pos_energy + neg_energy) * 0.5)
-                        st['peaks'].append(max(pos_energy, neg_energy))
+                if now >= self._auto_tune_start:
+                    elapsed = max(0.0, now - self._auto_tune_start)
+                    st_idx = min(len(self._auto_tune_freqs) - 1, int(elapsed / self._auto_tune_stage_dur))
+                    target_f = self._auto_tune_freqs[st_idx]
+                    if abs(self.carrier_freq - target_f) > 40.0:
+                        self._set_probe_carrier(target_f)
+                    st_elapsed = elapsed - st_idx * self._auto_tune_stage_dur
+                    settle_s = max(0.10, min(0.20, self._auto_tune_stage_dur * 0.28))
+                    if st_elapsed >= settle_s:
+                        st = self._auto_tune_stats.get(target_f)
+                        if st is not None:
+                            st['snr'].append(carrier_snr_db)
+                            st['pwr'].append(carrier_pwr)
+                            st['noise'].append((pos_energy + neg_energy) * 0.5)
+                            st['peaks'].append(max(pos_energy, neg_energy))
+                            st['pmods'].append(max(pos_peak_mod, neg_peak_mod))
+                            st['cfars'].append(max(pos_cfar, neg_cfar))
+                            st['snaps'].append(snap_hi)
             else:
                 self._finish_auto_tune(now)
         elif self.calibrating_until > 0.0:
@@ -2577,10 +2887,9 @@ class RadarEngine:
                 self._cal_peak = max(self._cal_peak, pos_energy, neg_energy)
             else:
                 self.calibrating_until = 0.0
-                target_floor = max(0.008, min(0.042, self._cal_peak * 1.40))
+                target_floor = max(0.012, min(0.045, self._cal_peak * 1.45))
                 self._calibrated_floor = target_floor
-                # Reflect calibrated floor cleanly onto Reach slider (15..100%)
-                r_fit = max(0.0, min(1.0, (0.045 - target_floor) / 0.037))
+                r_fit = max(0.0, min(1.0, (0.048 - target_floor) / 0.032))
                 self.range_pct = int(round(15 + r_fit * 85))
                 self.save_settings()
                 self._latest['last_action'] = f'✔ Calibrated Room Floor ({self.range_pct}% Reach)'
@@ -2588,30 +2897,40 @@ class RadarEngine:
                 if self.hud:
                     self.hud.show_action('Room Calibrated', '#30d158', 1.4, subtitle=f"Reach {self.range_pct}%")
 
-        # Independent Sensitivity (SNR/CFAR sharpness) + Reach (Physical distance / energy floor)
-        s_norm = max(0.0, min(1.0, (self.sensitivity - 20.0) / 80.0))
-        r_norm = max(0.0, min(1.0, (self.range_pct - 15.0) / 85.0))
-        threshold_snr = 2.55 - s_norm * 1.20
-        min_cfar = 1.80 - s_norm * 0.60
-        min_energy = max(self._calibrated_floor, 0.045 - r_norm * 0.037)
+        # Continuous close speech / breath sibilance guard (protects video recording without blocking silent waves)
+        out_ratio = out_mean / max(self._out_noise, 0.0012)
+        if snap_lo_mean >= 0.035 or out_ratio >= 2.6:
+            self._voice_frames = min(10, self._voice_frames + 1)
+        else:
+            self._voice_frames = max(0, self._voice_frames - 1)
+        voice_active = (self._voice_frames >= 3)
+
+        # Unified Thresholds (SNR + CFAR + Absolute Reach Floor + Carrier-Normalized Peak Modulation)
+        threshold_snr, min_cfar, min_energy, min_peak_mod = self.get_thresholds(carrier_pwr)
+        if voice_active:
+            threshold_snr *= 1.25
+            min_energy *= 1.40
+            min_peak_mod *= 1.30
 
         doppler_clean = (not is_calibrating) and (now >= self._impulse_blank_until)
         is_approach = (
             doppler_clean and
             pos_snr >= threshold_snr and
             pos_cfar >= min_cfar and
-            pos_energy > (neg_energy * 1.25) and
-            pos_energy > min_energy
+            pos_energy > (neg_energy * 1.55) and
+            pos_energy > min_energy and
+            pos_peak_mod >= min_peak_mod
         )
         is_recede = (
             doppler_clean and
             neg_snr >= threshold_snr and
             neg_cfar >= min_cfar and
-            neg_energy > (pos_energy * 1.25) and
-            neg_energy > min_energy
+            neg_energy > (pos_energy * 1.55) and
+            neg_energy > min_energy and
+            neg_peak_mod >= min_peak_mod
         )
 
-        # Fast leaky frame integration
+        # Sustained 3-frame temporal integration (~64ms eliminates single-block glitches, keeps normal wave instant)
         if is_approach:
             self.pos_consecutive = min(10, self.pos_consecutive + 1)
             self.neg_consecutive = max(0, self.neg_consecutive - 1)
@@ -2625,7 +2944,7 @@ class RadarEngine:
         action_fired = ''
         direction = 'idle'
 
-        # Flush pending single-snap -> Play/Pause if double-snap window (0.34s) expired
+        # Flush pending single-snap -> Play/Pause if double-snap window (0.45s) expired
         if self._pending_snap_time > 0.0 and now >= self._pending_snap_time:
             self._pending_snap_time = 0.0
             self.snap_count += 1
@@ -2634,8 +2953,6 @@ class RadarEngine:
                 self._latest['alt_tab_active'] = False
                 self._action_queue.put_nowait(('release_alt', {}))
                 action_fired = f'🫰 Snap #{self.snap_count}: Confirmed App Window'
-                if self.hud:
-                    self.hud.show_action('Selected App', '#30d158', 1.35, subtitle='Window Activated')
             else:
                 self._action_queue.put_nowait(('play_pause', {}))
                 lbl = getattr(self, 'current_context_label', 'Media')
@@ -2643,27 +2960,29 @@ class RadarEngine:
                 if self.hud:
                     self.hud.show_action('Play / Pause', '#bf5af2', 1.45, subtitle=lbl)
 
-        # 2b. Finger-Snap Transient Detector with Anti-Typing Chassis Rejection
+        # 2b. Finger-Snap Transient Detector with Anti-Typing & Speech Rejection
         if self.enabled and self.snap_enabled and self.mode != 'Air Theremin' and len(raw_in) >= 260:
-
-            # Anti-Typing Chassis Guard: keyboard taps couple strong transient excess into low/mid band (lp_excess)
-            is_keyboard_tap = (aud_peak >= 0.010) and (lp_excess * 1.4 >= hp_excess) and (sub_ratio >= 1.9 or lp_excess >= 0.0025)
+            # Count keyboard taps ONLY outside an active snap/double-snap window so Snap #1 room echo never kills Snap #2
+            in_snap_grace = (self._pending_snap_time > 0.0) or ((now - self.last_snap_time) < 0.45)
+            is_keyboard_tap = (not in_snap_grace) and (aud_peak >= 0.014) and (lp_excess * 1.4 >= hp_excess) and (sub_ratio >= 2.0 or lp_excess >= 0.003) and (snap_hi <= snap_lo * 1.2)
             if is_keyboard_tap:
                 self._typing_events.append(now)
-                recent_taps = sum(1 for t_ev in self._typing_events if (now - t_ev) <= 1.1)
-                if recent_taps >= 2:
+                recent_taps = sum(1 for t_ev in self._typing_events if (now - t_ev) <= 1.2)
+                if recent_taps >= 3:
                     self._typing_suppress_until = now + 1.0
                     self._pending_snap_time = 0.0
 
-            # True resonant finger snap: music-immune time-domain HP transient dominating LP thud + 1.8-5.6 kHz FFT crack
+            # True crisp finger snap: strong 1.8-5.6 kHz crack dominating <1.35 kHz speech/thuds
+            snap_hi_gate = max(0.18, float(getattr(self, '_calibrated_snap_hi', 0.24)))
             is_snap = (
-                aud_peak >= 0.032 and
-                crest >= 5.8 and
-                sub_ratio >= 2.1 and
-                hp_excess >= 0.008 and
-                peak_sub >= max(self._snap_bg_rms * 1.6, 0.010) and
-                snap_hi >= 0.075 and
-                hp_excess > (lp_excess * 1.45)
+                aud_peak >= 0.062 and
+                crest >= 6.5 and
+                sub_ratio >= 2.4 and
+                hp_excess >= 0.014 and
+                peak_sub >= max(self._snap_bg_rms * 1.8, 0.015) and
+                snap_hi >= snap_hi_gate and
+                snap_hi > (snap_lo * 1.30) and
+                hp_excess > (lp_excess * 1.65)
             )
 
             if not is_snap and sub_ratio < 2.2:
@@ -2671,12 +2990,11 @@ class RadarEngine:
                 self._snap_bg_rms = (1.0 - alpha_bg) * self._snap_bg_rms + alpha_bg * med_sub
 
             if is_snap and now >= self._typing_suppress_until:
-                # Prevent crisp snap broadband energy from leaking into Doppler wave triggers
-                self._impulse_blank_until = max(self._impulse_blank_until, now + 0.20)
+                self._impulse_blank_until = max(self._impulse_blank_until, now + 0.22)
                 self.pos_consecutive = 0
                 self.neg_consecutive = 0
                 if self.alt_tab_active and (now - self.last_snap_time) > 0.22:
-                    # 1 snap inside Alt+Tab confirms selection immediately
+                    # 1 snap inside App Switcher confirms selection immediately
                     self._pending_snap_time = 0.0
                     self.last_snap_time = now + 0.35
                     self.snap_count += 1
@@ -2684,29 +3002,25 @@ class RadarEngine:
                     self._latest['alt_tab_active'] = False
                     self._action_queue.put_nowait(('release_alt', {}))
                     action_fired = f'🫰 Snap #{self.snap_count}: Confirmed App Window'
-                    if self.hud:
-                        self.hud.show_action('Selected App', '#30d158', 1.35, subtitle='Window Activated')
                 elif self._pending_snap_time > 0.0 and (now - self.last_snap_time) >= 0.09:
-                    # 2 Quick Snaps -> Instant Alt+Tab App Switcher from ANY app!
+                    # 2 Quick Snaps -> Instant UIPI-proof App Switcher carousel from ANY app!
                     self._pending_snap_time = 0.0
                     self.last_snap_time = now + 0.45
                     self.snap_count += 1
                     self.alt_tab_active = True
                     self.alt_tab_expire_time = now + self.alt_tab_timeout
                     self._latest['alt_tab_active'] = True
-                    self._action_queue.put_nowait(('open_alt_tab', {}))
-                    action_fired = f'🫰🫰 Double-Snap: Task Switcher Opened (Alt+Tab)'
+                    self._action_queue.put_nowait(('open_alt_tab', {'forward': True}))
+                    action_fired = f'🫰🫰 Double-Snap: App Switcher Opened'
                     direction = 'toward'
-                    if self.hud:
-                        self.hud.show_action('App Switcher', '#ff9f0a', 1.8, subtitle='Wave to cycle · 1 Snap picks')
                 elif self._pending_snap_time == 0.0 and (now - self.last_snap_time) > self.snap_cooldown:
-                    # Snap #1 -> wait 0.34s to distinguish single snap (Play/Pause) from double snap (Alt+Tab)
+                    # Snap #1 -> wait 0.45s to cleanly catch a human double-snap without rushing
                     self.last_snap_time = now
-                    self._pending_snap_time = now + 0.34
+                    self._pending_snap_time = now + 0.45
 
         # 2c. Air Theremin Doppler-to-Cosmic Synth Modulation
         if self.mode == 'Air Theremin':
-            if carrier_detected and max(pos_snr, neg_snr) >= threshold_snr * 0.85 and max(pos_energy, neg_energy) > 0.0075:
+            if carrier_detected and max(pos_snr, neg_snr) >= threshold_snr * 0.85 and max(pos_energy, neg_energy) > 0.009:
                 signed = (pos_energy - neg_energy) / (pos_energy + neg_energy + 1e-6)
                 energy_mag = min(1.0, (pos_energy + neg_energy) / 0.12)
                 v_norm = max(0.0, min(1.0, 0.5 + 0.35 * signed + 0.15 * energy_mag))
@@ -2726,36 +3040,34 @@ class RadarEngine:
             self._theremin_env = 0.0
             self.theremin_note = 'Air Theremin'
 
-        # Hair-Trigger Gesture Evaluation (zero _pos_armed hesitation — fires immediately on frame 2!)
+        # Sustained 3-frame Gesture Evaluation + Return Lockout
         elapsed = now - self.last_trigger
         can_toward = elapsed > (self.rebound_cooldown if self.last_dir == 'away' else self.cooldown)
         can_away = elapsed > (self.rebound_cooldown if self.last_dir == 'toward' else self.cooldown)
 
         if carrier_detected and self.mode != 'Air Theremin':
-            # 1. While Alt-Tab is active -> cycle open apps rapidly
-            if self.alt_tab_active and elapsed > 0.24:
+            # 1. While App Switcher is active -> cycle open windows smoothly
+            if self.alt_tab_active and elapsed > 0.30:
                 if self.pos_consecutive >= self.frames_needed_quick:
                     self.alt_tab_expire_time = now + self.alt_tab_timeout
                     self._action_queue.put_nowait(('step_alt_tab', {'forward': True}))
-                    action_fired = 'Next App (Tab)'
+                    action_fired = 'Next App (Switcher)'
                     direction = 'toward'
                     self.last_trigger = now
                     self.last_dir = 'toward'
                     self.pos_consecutive = 0
-                    if self.hud:
-                        self.hud.show_action('Next App', '#ff9f0a', 1.5, subtitle='Tab')
+                    self.neg_consecutive = 0
                 elif self.neg_consecutive >= self.frames_needed_quick:
                     self.alt_tab_expire_time = now + self.alt_tab_timeout
                     self._action_queue.put_nowait(('step_alt_tab', {'forward': False}))
-                    action_fired = 'Previous App (Shift+Tab)'
+                    action_fired = 'Previous App (Switcher)'
                     direction = 'away'
                     self.last_trigger = now
                     self.last_dir = 'away'
                     self.neg_consecutive = 0
-                    if self.hud:
-                        self.hud.show_action('Prev App', '#ff9f0a', 1.5, subtitle='Shift+Tab')
+                    self.pos_consecutive = 0
 
-            # 2. Normal modes: immediate dispatch on frame 2 with zero delay
+            # 2. Normal modes: dispatch after 3 sustained directional frames (~64ms)
             elif not self.alt_tab_active:
                 if self.pos_consecutive >= self.frames_needed_quick and can_toward:
                     action_fired = self._dispatch_action(direction='toward')
@@ -2848,9 +3160,9 @@ class RadarEngine:
             self.alt_tab_active = True
             self.alt_tab_expire_time = time.monotonic() + self.alt_tab_timeout
             self._latest['alt_tab_active'] = True
-            self._action_queue.put_nowait(('open_alt_tab', {}))
+            self._action_queue.put_nowait(('open_alt_tab', {'forward': (direction == 'toward')}))
             desc = 'Windows Apps: Task Switcher'
-            hud_text = 'App Switcher'
+            hud_text = ''  # Dynamic Island live switcher banner renders target window name
             color = '#ff9f0a'
 
         elif effective_mode == 'Spotify':
@@ -2901,11 +3213,9 @@ class RadarEngine:
                 hud_text = 'Prev Slide'
                 color = '#ffd60a'
 
-        if self.hud and (hud_text or desc):
+        if self.hud and hud_text:
             sub_lbl = getattr(self, 'current_context_label', 'Active')
-            if effective_mode == 'Windows Apps (Alt+Tab)':
-                sub_lbl = 'Wave to cycle · 1 Snap picks'
-            self.hud.show_action(hud_text or desc, color, 1.35, subtitle=sub_lbl)
+            self.hud.show_action(hud_text, color, 1.35, subtitle=sub_lbl)
 
         return desc
 
@@ -3298,8 +3608,8 @@ body.gesture-flash {
 
       <label>CARRIER</label>
       <div class="freq-pills">
-        <button class="freq-pill" data-freq="18500">18.5k</button>
-        <button class="freq-pill" data-freq="19000">19.0k</button>
+        <button class="freq-pill" data-freq="18562.5">18.6k</button>
+        <button class="freq-pill" data-freq="19031.25">19.0k</button>
         <button class="freq-pill active" data-freq="19500">19.5k</button>
       </div>
     </div>
@@ -3512,6 +3822,11 @@ async function pollState() {
     if (!sensDragging && serverState.sensitivity !== undefined) {
       sensSlider.value = serverState.sensitivity;
       document.getElementById('sensValue').textContent = serverState.sensitivity + '%';
+    }
+    if (serverState.carrier_freq !== undefined) {
+      document.querySelectorAll('.freq-pill').forEach(b => {
+        b.classList.toggle('active', Math.abs(Number(b.dataset.freq) - serverState.carrier_freq) < 120);
+      });
     }
 
     const isLive = serverState.enabled && serverState.carrier_detected;
