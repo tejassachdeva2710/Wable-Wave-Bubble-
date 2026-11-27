@@ -2,6 +2,11 @@ __pycache__/
 *.py[cod]
 *.backup
 .env
+.venv/
+venv/
+build/
+dist/
+*.spec
+*.log
 outputs/
 radar_settings.json
-

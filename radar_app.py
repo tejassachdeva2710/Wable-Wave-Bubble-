@@ -961,7 +961,7 @@ class DynamicIslandHUD:
 
         draw = ImageDraw.Draw(canvas_img)
         new_btns: dict[str, tuple[int, int, int, int]] = {}
-        morphing_widget = (not is_capture) and is_animating and (full_widget or ph > 42 or self.target_h > 100)
+        morphing_widget = (not is_capture) and is_animating and (full_widget or self.target_h > 100 or (ph > 66 and mode_state != 'toast'))
 
         if morphing_widget:
             # Seamless 100+ FPS crossfade & clipped squircle zoom (zero abrupt pop-in at ph==145!)

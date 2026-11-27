@@ -1,5 +1,6 @@
+import os
 import sys
-sys.path.insert(0, r'C:\Users\Tejas Sachdeva\Documents\Codex\2026-11-24\acoustic-doppler-radar-control-your-pc')
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from radar_app import RadarEngine
 import time
 
