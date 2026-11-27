@@ -1,6 +1,6 @@
 <div align="center">
 
-# SonarIsland — Ultrasonic Dynamic Island & Touchless PC Control
+# AirDeck — Ultrasonic Dynamic Island & Touchless PC Control
 
 **Turn your laptop's built-in speaker and microphone into a sub-25ms acoustic Doppler radar and an interactive 100+ FPS Dynamic Island HUD for Windows 11.**
 
@@ -20,9 +20,9 @@
 
 ---
 
-## Why SonarIsland?
+## Why AirDeck?
 
-Most gesture systems force you to buy dedicated infrared hardware or leave a webcam pointed at your face all day. **SonarIsland** turns the audio hardware already inside your laptop into an active ultrasonic radar, paired with a native, non-focus-stealing Win32 Dynamic Island overlay at the top of your screen.
+Most gesture systems force you to buy dedicated infrared hardware or leave a webcam pointed at your face all day. **AirDeck** turns the audio hardware already inside your laptop into an active ultrasonic radar, paired with a native, non-focus-stealing Win32 Dynamic Island overlay at the top of your screen.
 
 Wave your hand through the air to flip browser tabs, skip tracks, scroll articles, cycle `Alt+Tab` windows, or sculpt pentatonic synth notes — all while your hands stay off the keyboard and your privacy stays intact.
 
@@ -46,12 +46,12 @@ Hover or click the resting capsule at the top-center of your screen to spring it
 ---
 
 ### 2. Automatic First-Run Environment Calibration
-Every room, speaker, and microphone behaves differently. On first launch, SonarIsland automatically sweeps **19.5 kHz**, **19.0 kHz**, and **18.5 kHz** in WASAPI Exclusive mode, measures real transducer SNR and room acoustic reflections, selects the optimal carrier frequency, saves your **Base** profile to `radar_settings.json`, and lets you customize freely—with one-click **Reset Base** or **Re-Test** anytime on Page 4.
+Every room, speaker, and microphone behaves differently. On first launch, AirDeck automatically sweeps **19.5 kHz**, **19.0 kHz**, and **18.5 kHz** in WASAPI Exclusive mode, measures real transducer SNR and room acoustic reflections, selects the optimal carrier frequency, saves your **Base** profile to `radar_settings.json`, and lets you customize freely—with one-click **Reset Base** or **Re-Test** anytime on Page 4.
 
 ---
 
 ### 3. Contactless Controls & Context-Aware Auto Mode
-In **Auto (Context-Aware)** mode, SonarIsland reads your active foreground window and adapts automatically:
+In **Auto (Context-Aware)** mode, AirDeck reads your active foreground window and adapts automatically:
 
 | Gesture | Browser (Chrome / Edge / Zen) | Media (Spotify / YouTube) | Desktop (`Alt+Tab`) | Reader / Editor | Presentation |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -91,7 +91,7 @@ Plus **Air Theremin** mode: wave your hand above the keyboard to sculpt live **C
 ### 1. Install Dependencies
 ```bash
 git clone <your-repo-url>
-cd <your-repo-name>
+cd airdeck
 pip install -r requirements.txt
 ```
 
